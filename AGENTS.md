@@ -41,6 +41,7 @@ Optional:
 - `gh`, signed in (`gh auth status`), for the GitHub card.
 - `ssh` with key login, for remote machines.
 - `bsdtar` or `unzip`, for `import`.
+- `ffmpeg`, so saved videos come out as H.264 with AAC sound, which X and iPhones play with sound. Browsers on Linux can only make Opus sound, which X mutes.
 
 ## 2. Find the data and write the config
 

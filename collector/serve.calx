@@ -1,8 +1,14 @@
 // Serves the front end (web/) and the data. Only web/, the sample and data/wrapped.json are
 // reachable: nothing else under data/ is served. It listens on 127.0.0.1 unless --bind gives
 // another address, such as this machine's Tailscale address for the phone.
-import std.http.server.{Server, Response, from_dir}
-import std.fs.{read, exists}
+//
+// POST /api/finish takes a video the page made and gives it back re-encoded by ffmpeg as H.264
+// High with AAC-LC sound, yuv420p, 30 fps, moov first: what X, iOS and chat apps play with
+// sound. Browsers on Linux can't encode AAC, so without this their videos carry Opus, which X
+// mutes. Without ffmpeg it answers 501 and the page keeps its own file.
+import std.http.server.{Server, Response, Request, from_dir}
+import std.fs.{read, write, exists, temp_dir, remove_dir_all}
+import std.process.{Command}
 
 fn file_response(path: String, kind: str) -> Response {
     if not exists(path.copy()) {
@@ -15,9 +21,66 @@ fn file_response(path: String, kind: str) -> Response {
     return Response.new(200, String(kind), body).with_header(String("Cache-Control"), String("no-store"))
 }
 
+fn has_ffmpeg() -> bool {
+    return match Command.new(String("ffmpeg")).args(["-hide_banner", "-version"]).output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    }
+}
+
+fn finish_video(req: Request) -> Response {
+    if req.body.is_empty() {
+        return Response.error(400, "no video in the request")
+    }
+    let dir = match temp_dir() {
+        ok(d) => d,
+        err(e) => return Response.error(500, "no temporary folder: {e}"),
+    }
+    let input = "{dir}/in"
+    let output = "{dir}/out.mp4"
+    var res = Response.error(500, "ffmpeg failed")
+    match write(input.copy(), req.body.copy()) {
+        ok => {
+            match Command.new(String("ffmpeg")).args([
+                "-hide_banner", "-loglevel", "error", "-y", "-i", input.copy(),
+                "-map", "0:v:0", "-map", "0:a:0?",
+                "-vf", "scale=out_range=tv,format=yuv420p", "-color_range", "tv",
+                "-c:v", "libx264", "-profile:v", "high", "-level", "4.2", "-pix_fmt", "yuv420p",
+                "-preset", "veryfast", "-crf", "21", "-maxrate", "16M", "-bufsize", "32M", "-r", "30", "-g", "60",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                "-movflags", "+faststart", output.copy(),
+            ]).timeout(600000).output() {
+                ok(o) => {
+                    if o.status.success() {
+                        match read(output.copy()) {
+                            ok(b) => res = Response.new(200, String("video/mp4"), b).with_header(String("Cache-Control"), String("no-store")),
+                            err(_) => {},
+                        }
+                    } else {
+                        let msg = String.from_utf8(o.stderr.copy()) ?? String()
+                        eprintln("ffmpeg: {msg.trim()}")
+                    }
+                },
+                err(e) => eprintln("ffmpeg didn't start: {e}"),
+            }
+        },
+        err(e) => eprintln("can't write the upload: {e}"),
+    }
+    // The folder temp_dir made for this request, and only that.
+    if let err(e) = remove_dir_all(dir.copy()) {
+        eprintln("couldn't remove {dir}: {e}")
+    }
+    return res
+}
+
 pub fn serve(port: u16, bind: String) ! Error {
     var server = try Server.listen(port, bind.copy())
+    server.max_body = 1024 * 1024 * 1024    // a long full-size video
+    let ffmpeg = has_ffmpeg()
     println("Claude Wrapped on {server.url()}  (dashboard: {server.url()}#/dashboard, sample: {server.url()}?sample)")
+    if not ffmpeg {
+        println("ffmpeg isn't installed: saved videos keep the browser's own sound format, which X may mute")
+    }
     loop {
         if let req = server.next() {
             let p = req.path.copy()
@@ -25,8 +88,15 @@ pub fn serve(port: u16, bind: String) ! Error {
                 server.respond(req, file_response(String("data/wrapped.json"), "application/json"))
             } else if p == "/sample/wrapped.sample.json" {
                 server.respond(req, file_response(String("sample/wrapped.sample.json"), "application/json"))
+            } else if p == "/api/finish" and req.method == "POST" {
+                if ffmpeg {
+                    server.respond(req, finish_video(req))
+                } else {
+                    server.respond(req, Response.error(501, "ffmpeg isn't installed here"))
+                }
             } else if p == "/web" or p.starts_with("/web/") {
-                server.respond(req, Response.redirect("/{p.trim_prefix("/web").trim_prefix("/")}"))
+                // Keep the query (?sample, ?seed=3) when dropping the /web prefix.
+                server.respond(req, Response.redirect("/{req.target.trim_prefix("/web").trim_prefix("/")}"))
             } else {
                 server.respond(req, from_dir(String("web"), req))
             }

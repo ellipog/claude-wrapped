@@ -445,18 +445,43 @@ export async function videoHow(size = 'full') {
 }
 export const canVideo = async () => !!(await videoHow());
 
+// Browsers on Linux can't encode AAC, so their MP4s carry Opus sound, which X (and older iPhones
+// and some chat apps) play silent, and the recorder fallback writes WebM. The local server re-encodes
+// the file with ffmpeg to H.264 High + AAC-LC, yuv420p, moov first. Without that server (a static
+// host, or no ffmpeg) the browser's own file is kept.
+async function finishVideo(blob, o) {
+  try {
+    const res = await fetch(new URL('../api/finish', location.href), { method: 'POST', body: blob, signal: o.signal });
+    if (!res.ok) return blob;
+    const out = await res.blob();
+    return out.size ? new Blob([out], { type: 'video/mp4' }) : blob;
+  } catch (e) {
+    if (e?.name === 'AbortError') throw e;
+    return blob;
+  }
+}
+
 async function videoOf(env, cards, o) {
   const way = await videoHow(o.size);
   if (!way) throw new Error('This browser cannot make video');
   const loop = cards.length === 1;
-  if (way.live) return record(env, cards, way, { ...o, loop });
+  // Making the frames is most of the bar; the server finishing the file is the last bit.
+  const raw = await videoMade(env, cards, way, { ...o, loop, onProgress: (p) => o.onProgress?.(p * 0.95) });
+  o.onProgress?.(0.97);
+  const done = await finishVideo(raw, o);
+  o.onProgress?.(1);
+  return done;
+}
+
+async function videoMade(env, cards, way, o) {
+  const loop = o.loop;
+  if (way.live) return record(env, cards, way, o);
   const out = new Video(way.config, FPS), events = [];
   try {
-    const ms = await play(env, cards, { ...o, dt: 1000 / FPS, scale: way.scale, loop, emit: (canvas) => out.add(canvas), onEvent: (e) => events.push(e), onProgress: (p) => o.onProgress?.(p * 0.96) });
+    const ms = await play(env, cards, { ...o, dt: 1000 / FPS, scale: way.scale, loop, emit: (canvas) => out.add(canvas), onEvent: (e) => events.push(e) });
     let audio = null;
     if (o.sound) { try { audio = await soundtrack(events, ms, { loop }); } catch (e) { console.warn('The video was saved without sound:', e); } }
     const blob = await out.finish(audio);
-    o.onProgress?.(1);
     return blob;
   } catch (e) { out.cancel(); throw e; }
 }
@@ -536,7 +561,9 @@ export function exportSet(env, what, { onProgress, signal } = {}) {
     const size = what.small ? 'small' : 'full';
     const base = `claude-wrapped${env.data.meta?.year ? `-${env.data.meta.year}` : ''}`;
     const order = (c) => String(env.cards ? env.cards.indexOf(c) + 1 : cards.indexOf(c) + 1).padStart(2, '0');
-    const file = (blob, name) => new File([blob], `${name}.${K.ext()}`, { type: K.type() });
+    // A video's extension follows what it came back as: MP4 once the server has finished it.
+    const ext = (blob) => (kind === 'video' && blob.type ? (blob.type.includes('mp4') ? 'mp4' : 'webm') : K.ext());
+    const file = (blob, name) => new File([blob], `${name}.${ext(blob)}`, { type: kind === 'video' && blob.type ? blob.type : K.type() });
     const make = (list, progress) => (kind === 'gif' ? gifOf(env, list, { onProgress: progress, signal }) : videoOf(env, list, { onProgress: progress, signal, sound: what.sound, size }));
     if (kind !== 'png' && what.combined && cards.length > 1) return [file(await make(cards, onProgress), base)];
     // One file a card. Progress runs on how long each card plays, so the bar moves evenly.
