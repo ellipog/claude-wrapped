@@ -284,12 +284,24 @@ article.plate.is-in { opacity: 1; animation: drop 380ms var(--slam); }
 .thumb[aria-checked="true"] .thumb__pic i { background: var(--lime); }
 .thumb[aria-checked="true"] .thumb__pic i svg { fill: var(--void); }
 .thumb:hover .thumb__name { color: var(--bone); }
+/* How much longer a picked card stays up in a GIF or video: a stepper across the foot of its picture. */
+.thumbs li { position: relative; }
+.hold { position: absolute; left: 3px; top: 98px; width: 66px; height: 27px; display: flex; align-items: stretch; background: var(--void); font: 11px/14px var(--text); color: var(--mute); }
+.hold[hidden] { display: none; }
+.hold button { appearance: none; border: 0; padding: 0; background: none; color: var(--bone); cursor: pointer; width: 21px; flex: none; display: grid; place-items: center; }
+.hold button svg { fill: currentColor; }
+.hold button:hover { color: var(--lime); }
+.hold button:disabled { color: var(--line); cursor: default; }
+.hold button:focus-visible { outline-offset: -3px; }
+.hold output { flex: 1; display: grid; place-items: center; white-space: nowrap; letter-spacing: -0.5px; }
+.hold.is-on output { color: var(--lime); }
 .sheet .switch button { border: 0; }
 .sheet__foot { display: flex; align-items: center; gap: 12px 18px; border-top: 3px solid var(--line); padding: 12px 24px calc(12px + env(safe-area-inset-bottom, 0px)); min-height: 72px; font: 11px/14px var(--text); color: var(--mute); }
 .sheet__sum { display: flex; gap: 24px; margin: 0 auto 0 0; }
 .sheet__sum dt { font: 11px/14px var(--text); color: var(--mute); }
 .sheet__sum dd { font: calc(2 * var(--jm))/.86 var(--display); color: var(--bone); margin: 0; padding: 6px 0 3px; white-space: nowrap; min-height: 41px; }
 .sheet__sum .is-bad { color: var(--bad); }
+.sheet__sum .is-over { display: block; font: 11px/14px var(--text); color: var(--warn); padding-top: 3px; }
 .sheet__foot .btn:disabled { opacity: .35; cursor: default; }
 .sheet__foot .save__t { padding-left: 0; color: var(--bone); }
 .sheet__foot .save__n { color: var(--bone); }

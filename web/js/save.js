@@ -2,7 +2,7 @@
 // Picture, GIF or Video. "More" opens the sheet, where any set of cards can be picked, as separate
 // files or as one GIF or video of the cards in order. Files are downloaded (several as a zip); on
 // a touch screen that can share files they go to the share sheet instead.
-import { KINDS, exportSet, estimate, describe, thumb, canVideo, videoHow, bundle, canShare, download, share } from './export.js';
+import { KINDS, HOLDS, X_LIMIT, exportSet, estimate, describe, thumb, canVideo, videoHow, bundle, canShare, download, share } from './export.js';
 import { canSound } from './audio.js';
 import { Px, RAMPS, C, cellCss } from './dither.js';
 import { sound } from './sound.js';
@@ -17,6 +17,8 @@ const ICONS = {
   down: [[4, 1, 1, 4], [2, 4, 5, 1], [3, 5, 3, 1], [4, 6, 1, 1], [1, 8, 7, 1]],
   stop: [[1, 1, 1, 1], [2, 2, 1, 1], [3, 3, 1, 1], [4, 4, 1, 1], [5, 5, 1, 1], [6, 6, 1, 1], [7, 7, 1, 1], [7, 1, 1, 1], [6, 2, 1, 1], [5, 3, 1, 1], [3, 5, 1, 1], [2, 6, 1, 1], [1, 7, 1, 1]],
   tick: [[1, 4, 1, 1], [2, 5, 1, 1], [3, 6, 1, 1], [4, 5, 1, 1], [5, 4, 1, 1], [6, 3, 1, 1], [7, 2, 1, 1]],
+  less: [[2, 4, 5, 1]],
+  longer: [[2, 4, 5, 1], [4, 2, 1, 5]],
 };
 export const saveIcon = (name, size = 18) => `<svg viewBox="0 0 9 9" width="${size}" height="${size}" shape-rendering="crispEdges" aria-hidden="true">${ICONS[name].map(([x, y, w, h]) => `<rect x="${x}" y="${y}" width="${w}" height="${h}"/>`).join('')}</svg>`;
 const button = (attrs, icon, label, cls = '') => `<button type="button" class="save__b ${cls}" ${attrs}>${saveIcon(icon)}${label ? `<span>${label}</span>` : ''}</button>`;
@@ -25,6 +27,8 @@ const button = (attrs, icon, label, cls = '') => `<button type="button" class="s
 const sheetFor = (files) => window.matchMedia('(pointer: coarse)').matches && canShare(files);
 
 const clockText = (ms) => { const s = Math.round(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+const holdText = (ms) => `+${Math.round(ms / 1000)} s`;
+const LAST = [0, 1000, 2000, 3000, 5000]; // what the last card can be held for with one press
 const sizeText = (b) => (b >= 1e6 ? `${(b / 1e6).toFixed(b >= 1e7 ? 0 : 1)} MB` : `${Math.max(1, Math.round(b / 1e3))} KB`);
 
 // A dithered progress bar in the card's ramp. Returns the function that moves it.
@@ -120,7 +124,8 @@ export class SaveRow {
     }
     let files = null;
     try {
-      files = await exportSet(env, { cards: [card], kind, sound: kind === 'video' && sound.on && (await canSound((await videoHow())?.live)) }, { onProgress: job.progress, signal: job.stop.signal });
+      // A card saved on its own stays up a little longer once it has settled.
+      files = await exportSet(env, { cards: [card], kind, holds: { [card.id]: HOLDS.each }, sound: kind === 'video' && sound.on && (await canSound((await videoHow())?.live)) }, { onProgress: job.progress, signal: job.stop.signal });
     } catch (err) {
       if (err?.name !== 'AbortError') { console.error(err); this.fail(KINDS[kind].label, hadFocus); }
     }
@@ -174,6 +179,8 @@ class SaveSheet {
     this.small = false;
     this.sound = false;
     this.guess = {};
+    this.held = {}; // card id -> the extra ms asked for on that card's own stepper
+    this.endHold = null; // the extra ms for the card that ends a file, once it has been chosen
     this.info = new Map(); // card id -> { ms, guesses }
     this.thumbs = new Map();
     this.job = null;
@@ -224,13 +231,17 @@ class SaveSheet {
         <div class="sheet__row"><h3>Cards</h3><div class="switch">
           <button type="button" data-set="all">All</button><button type="button" data-set="none">None</button><button type="button" data-set="this">This one</button>
         </div></div>
-        <ol class="thumbs">${this.cards.map((c) => `<li><button type="button" class="thumb" role="checkbox" aria-checked="false" data-card="${c.id}"><span class="thumb__pic"><i>${saveIcon('tick', 15)}</i></span><span class="thumb__name">${esc(c.title)}</span></button></li>`).join('')}</ol>
+        <ol class="thumbs">${this.cards.map((c) => `<li>
+          <button type="button" class="thumb" role="checkbox" aria-checked="false" data-card="${c.id}"><span class="thumb__pic"><i>${saveIcon('tick', 15)}</i></span><span class="thumb__name">${esc(c.title)}</span></button>
+          <span class="hold" role="group" aria-label="Hold ${esc(c.title)}" hidden><button type="button" data-hold="-1" data-for="${c.id}" aria-label="Shorter">${saveIcon('less', 9)}</button><output></output><button type="button" data-hold="1" data-for="${c.id}" aria-label="Longer">${saveIcon('longer', 9)}</button></span>
+        </li>`).join('')}</ol>
         <div class="sheet__row"><h3>Format</h3><div class="switch" role="radiogroup" aria-label="Format">
           ${Object.keys(KINDS).filter((k) => k !== 'video' || this.video).map((k) => radio('kind', k, KINDS[k].label, false)).join('')}
         </div></div>
         <div class="sheet__row" data-row="as"><h3>As</h3><div class="switch" role="radiogroup" aria-label="As">${radio('as', 'each', 'A file each', false)}${radio('as', 'one', 'One file', false)}</div></div>
         <div class="sheet__row" data-row="size"><h3>Size</h3><div class="switch" role="radiogroup" aria-label="Size">${radio('size', 'full', '1080 × 1920', false)}${radio('size', 'small', '540 × 960', false)}</div></div>
         <div class="sheet__row" data-row="sound"><h3>Sound</h3><div class="switch" role="radiogroup" aria-label="Sound">${radio('sound', 'on', 'On', false)}${radio('sound', 'off', 'Off', false)}</div></div>
+        <div class="sheet__row" data-row="last"><h3>Hold last</h3><div class="switch" role="radiogroup" aria-label="Hold the last card">${LAST.map((ms) => radio('last', ms, holdText(ms), false)).join('')}</div></div>
         <div data-row="guess"></div>
       </div>
       <footer class="sheet__foot"></footer>`;
@@ -239,7 +250,19 @@ class SaveSheet {
 
   what() {
     const cards = this.cards.filter((c) => this.picked.has(c.id));
-    return { cards, kind: this.kind, combined: this.combined && this.kind !== 'png' && cards.length > 1, sound: this.kind === 'video' && this.sound, small: this.kind === 'video' && this.small };
+    const combined = this.combined && this.kind !== 'png' && cards.length > 1;
+    const holds = {};
+    if (this.kind !== 'png') for (const c of cards) holds[c.id] = this.holdFor(c, cards, combined);
+    return { cards, kind: this.kind, combined, holds, sound: this.kind === 'video' && this.sound, small: this.kind === 'video' && this.small };
+  }
+
+  // How much longer a finished card stays up. Its own stepper wins. Otherwise the card that ends
+  // a file gets the end hold: every card when each is a file of its own, the last one when they
+  // are one file. The cards before it move on as the story does.
+  holdFor(card, cards, combined) {
+    if (this.held[card.id] != null) return this.held[card.id];
+    if (!combined) return this.endHold ?? HOLDS.each;
+    return card === cards[cards.length - 1] ? this.endHold ?? HOLDS.last : 0;
   }
 
   // Brings every control and the sums in line with what is chosen.
@@ -256,6 +279,20 @@ class SaveSheet {
     $('[data-as="one"]').textContent = this.kind === 'gif' ? 'One GIF' : 'One video';
     $('[data-row="as"]').hidden = !moving || !many;
     $('[data-row="sound"]').hidden = this.kind !== 'video' || !this.canSound;
+    // Each picked card carries its hold; the row sets the last card's with one press.
+    all('.hold').forEach((h) => {
+      const ms = what.holds[h.querySelector('[data-for]').dataset.for];
+      h.hidden = ms == null;
+      if (ms == null) return;
+      h.querySelector('output').textContent = holdText(ms);
+      h.classList.toggle('is-on', ms > 0);
+      h.querySelector('[data-hold="-1"]').disabled = ms <= 0;
+      h.querySelector('[data-hold="1"]').disabled = ms >= HOLDS.max;
+    });
+    const last = what.cards[what.cards.length - 1];
+    $('[data-row="last"]').hidden = !moving || !last;
+    $('[data-row="last"] h3').textContent = what.combined ? 'Hold last' : 'Hold';
+    all('[data-last]').forEach((b) => b.setAttribute('aria-checked', String(!!last && +b.dataset.last === what.holds[last.id])));
     // A card with a question plays with the answer picked here.
     const asks = what.cards.filter((c) => this.info.get(c.id)?.guesses.length);
     $('[data-row="guess"]').innerHTML = asks.map((c) => {
@@ -272,8 +309,11 @@ class SaveSheet {
   foot(what, sum) {
     const n = what.cards.length, moving = what.kind !== 'png';
     const stat = (label, value) => `<div><dt>${label}</dt><dd>${value}</dd></div>`;
+    // One video longer than X takes says so beside its length.
+    const over = sum && what.kind === 'video' && sum.files === 1 && sum.ms > X_LIMIT;
+    const length = sum ? `${clockText(sum.ms)}${over ? `<small class="is-over">! X takes ${clockText(X_LIMIT)}</small>` : ''}` : '';
     this.el.querySelector('.sheet__foot').innerHTML = `
-      <dl class="sheet__sum">${stat('Cards', n)}${moving ? stat('Length', sum ? clockText(sum.ms) : '') : ''}${stat('Size', sum ? `about ${sizeText(sum.bytes)}` : '')}</dl>
+      <dl class="sheet__sum">${stat('Cards', n)}${moving ? stat('Length', length) : ''}${stat('Size', sum ? `about ${sizeText(sum.bytes)}` : '')}</dl>
       <button class="btn btn--main" type="button" data-act="go"${n ? '' : ' disabled'}>Save</button>`;
   }
 
@@ -317,7 +357,15 @@ class SaveSheet {
     else if (d.sound) this.sound = d.sound === 'on';
     else if (d.size) this.small = d.size === 'small';
     else if (d.guess) this.guess[d.for] = d.guess;
-    else return;
+    else if (d.hold) {
+      const now = this.what().holds[d.for] || 0;
+      this.held[d.for] = Math.max(0, Math.min(HOLDS.max, now + +d.hold * 1000));
+    } else if (d.last) {
+      // The end hold, which takes over from the steppers of the cards it is for.
+      const { cards, combined } = this.what();
+      this.endHold = +d.last;
+      for (const c of combined ? cards.slice(-1) : cards) delete this.held[c.id];
+    } else return;
     this.files = null;
     this.refresh();
   }

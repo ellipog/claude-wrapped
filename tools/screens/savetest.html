@@ -1,6 +1,6 @@
 <!doctype html>
 <!-- Presses the save buttons the way a person would and checks the files that come out: every
-     card as a picture and as a GIF, a video, the sheet (several cards, one file or a zip), cancel,
+     card as a picture and as a GIF, a video, the sheet (several cards, one file or a zip, cards held longer), cancel,
      and the dashboard's panels. Run it with the selftest runner:
        calx tools/screens/selftest.calx 'http://127.0.0.1:8787/tools/screens/savetest.html'
      ?app=/web/%3Fsample picks the page under test. ?cards=tokens,week checks only those cards. -->
@@ -170,6 +170,70 @@ async function run() {
   const names = all ? await zipNames(all.blob) : [];
   check('every card as pictures in a zip', all && /\.zip$/.test(all.name) && names.length === story.cards.length && names.every((x) => /\.png$/.test(x)), all ? `${all.name} ${names.length} files ${all.blob.size} bytes` : 'no file');
   await until(() => !doc().querySelector('.sheet').open, 4000);
+
+  // Holding finished cards longer: the stepper on a picked card, and Hold last for the end of a file.
+  const openSheet = async () => { row('[data-act="more"]').click(); await until(() => doc().querySelector('.sheet')?.open, 2000); await sleep(200); };
+  const tap = async (sel) => { sheet(sel).click(); await sleep(120); };
+  const hold = (id) => sheet(`[data-for="${id}"][data-hold="1"]`).closest('.hold');
+  // The length the sheet shows, in seconds, once it has worked it out.
+  const seconds = async () => { let s = -1; await until(() => { const m = /(\d+):(\d\d)/.exec(sheet('.sheet__sum')?.textContent || ''); if (m) s = +m[1] * 60 + +m[2]; return !!m; }, 30000); return s; };
+  const pickOnly = async (ids, kind) => { await tap('[data-set="none"]'); for (const id of ids) await tap(`[data-card="${id}"]`); await tap(`[data-kind="${kind}"]`); };
+  const place = count();
+
+  await openSheet();
+  await pickOnly(['cache'], 'gif');
+  check('a picked card shows its hold, the others do not', !hold('cache').hidden && hold('tokens').hidden && /\+1 s/.test(hold('cache').textContent), hold('cache').textContent);
+  await tap('[data-for="cache"][data-hold="-1"]');
+  const s0 = await seconds();
+  const g0 = await next(() => sheet('[data-act="go"]').click(), 60000);
+  const i0 = g0 ? await gif(g0.blob) : { frames: 0 };
+  await until(() => !doc().querySelector('.sheet').open, 4000);
+  await openSheet();
+  await pickOnly(['cache'], 'gif');
+  await tap('[data-for="cache"][data-hold="1"]');
+  await tap('[data-for="cache"][data-hold="1"]');
+  const s2 = await seconds();
+  check('the length the sheet shows grows by the hold', /\+2 s/.test(hold('cache').textContent) && s2 - s0 === 2, `${s0} s, then ${s2} s`);
+  const g2 = await next(() => sheet('[data-act="go"]').click(), 60000);
+  const i2 = g2 ? await gif(g2.blob) : { frames: 0 };
+  check('a GIF held 2 s longer has 2 s more frames, and they decode', i0.frames > 1 && i2.moves && Math.abs((i2.frames - i0.frames) * 70 - 2000) <= 140, `${i0.frames} frames, then ${i2.frames}`);
+  await until(() => !doc().querySelector('.sheet').open, 4000);
+
+  if (canVideo) {
+    await openSheet();
+    await pickOnly(['night', 'months'], 'video');
+    await tap('[data-as="one"]');
+    await tap('[data-size="small"]');
+    check('in one file the last card is held 2 s and the others are not', /\+0 s/.test(hold('night').textContent) && /\+2 s/.test(hold('months').textContent) && sheet('[data-last="2000"]').getAttribute('aria-checked') === 'true', `${hold('night').textContent} ${hold('months').textContent}`);
+    const a = await seconds();
+    await tap('[data-last="5000"]');
+    const b = await seconds();
+    check('Hold last sets the last card with one press', /\+5 s/.test(hold('months').textContent) && /\+0 s/.test(hold('night').textContent) && b - a === 3, `${a} s, then ${b} s`);
+    const v = await next(() => sheet('[data-act="go"]').click(), 120000);
+    const vi = v ? await video(v.blob) : { size: [0, 0], seconds: 0 };
+    check(`a held video runs as long as the sheet said${v ? ` (${vi.seconds.toFixed(1)} s for ${b} s)` : ''}`, v && vi.size[0] === 540 && Math.abs(vi.seconds - b) < 1, v ? `${v.name} ${vi.seconds.toFixed(2)} s` : 'no file');
+    await until(() => !doc().querySelector('.sheet').open, 4000);
+
+    // One video of everything, pushed past what X takes.
+    await openSheet();
+    await tap('[data-set="all"]');
+    await tap('[data-kind="video"]');
+    await tap('[data-as="one"]');
+    let total = await seconds();
+    for (const c of story.cards) {
+      if (total > 140) break;
+      for (let k = 0; k < 10; k++) await tap(`[data-for="${c.id}"][data-hold="1"]`);
+      total = await seconds();
+    }
+    check('one video past 2:20 is marked for X', total > 140 && /2:20/.test(sheet('.is-over')?.textContent || ''), `${total} s: ${sheet('.sheet__sum').textContent.replace(/\s+/g, ' ')}`);
+    await tap('[data-kind="gif"]');
+    await seconds();
+    check('the mark is for video only', !sheet('.is-over'));
+    sheet('[data-act="close"]').click();
+    await until(() => !doc().querySelector('.sheet').open, 4000);
+  }
+  await until(() => !story.exporting, 3000);
+  check('holding cards left the story where it was', count() === place && !story.exporting, count());
 
   // The dashboard's panels.
   win().location.hash = '#/dashboard';

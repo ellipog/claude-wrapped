@@ -5,6 +5,12 @@
 //   calx serve . --port 8787          from the repo root, in another terminal
 //   calx tools/screens/saves.calx     from the repo root; writes docs/screenshots/
 //   calx tools/screens/saves.calx http://127.0.0.1:8788
+//
+// With `story` after the address, only export-story.mp4 is made, and from the collector's own
+// server (`wrapped serve`, the app at /), so the video goes through its finishing pass and comes
+// out with AAC sound:
+//
+//   calx tools/screens/saves.calx http://127.0.0.1:8787 story
 import std.env.{args}
 import std.http.{fetch}
 import std.http.websocket.{Message, WebSocket, connect}
@@ -41,9 +47,11 @@ const FILES: str = #"
   const b64 = async (blob) => { const b = new Uint8Array(await blob.arrayBuffer()); let s = ''; for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode.apply(null, b.subarray(i, i + 32768)); return btoa(s); };
   const out = {};
   const one = async (name, what) => { const [f] = await ex.exportSet(env, what, {}); out[name + f.name.slice(f.name.lastIndexOf('.'))] = await b64(f); };
+  // The holds are the ones the buttons give: a card on its own, and the last card of a file.
+  await one('export-story', { cards: [card('intro'), card('streak'), card('share')], kind: 'video', combined: true, sound: true, small: true, holds: { share: ex.HOLDS.last } });
+  if (window.onlyStory) return JSON.stringify(out);
   await one('export-night', { cards: [card('night')], kind: 'png' });
-  await one('export-night', { cards: [card('night')], kind: 'gif' });
-  await one('export-story', { cards: [card('intro'), card('streak'), card('share')], kind: 'video', combined: true, sound: true, small: true });
+  await one('export-night', { cards: [card('night')], kind: 'gif', holds: { night: ex.HOLDS.each } });
   // The four GIFs at the top of the README.
   env.guesses = { model: 'Opus 5.5' };
   for (const id of ['tokens', 'week', 'model', 'night']) await one('readme-' + id, { cards: [card(id)], kind: 'gif' });
@@ -160,22 +168,29 @@ fn main() ! Error {
     var tab = Tab { ws: try connect(socket.copy(), limit: 536870912), id: 0 }
     _ = try tab.send("Page.enable", String(#"{}"#))
 
-    println("the save row")
-    try tab.open("{base}/web/?sample&still#card=tokens", 1440, 900, 1, false)
-    try tab.shot("{dir}/save-row-desktop.png")
-    try tab.open("{base}/web/?sample&still#card=tokens", 390, 844, 2, true)
-    try tab.shot("{dir}/save-row-phone.png")
+    let story_only = a.len() > 1 and a[1] == "story"
+    if story_only {
+        println("the story video, finished by the server")
+        try tab.open("{base}/?sample&seed=5#card=tokens", 1440, 900, 1, false)
+        _ = try tab.eval("(window.onlyStory = true, 'ok')")
+    } else {
+        println("the save row")
+        try tab.open("{base}/web/?sample&still#card=tokens", 1440, 900, 1, false)
+        try tab.shot("{dir}/save-row-desktop.png")
+        try tab.open("{base}/web/?sample&still#card=tokens", 390, 844, 2, true)
+        try tab.shot("{dir}/save-row-phone.png")
 
-    println("the save sheet")
-    try tab.open("{base}/web/?sample&still#card=tokens", 1440, 900, 1, false)
-    _ = try tab.eval(SHEET)
-    try tab.shot("{dir}/save-sheet-desktop.png")
-    try tab.open("{base}/web/?sample&still#card=tokens", 390, 844, 2, true)
-    _ = try tab.eval(SHEET)
-    try tab.shot("{dir}/save-sheet-phone.png")
+        println("the save sheet")
+        try tab.open("{base}/web/?sample&still#card=tokens", 1440, 900, 1, false)
+        _ = try tab.eval(SHEET)
+        try tab.shot("{dir}/save-sheet-desktop.png")
+        try tab.open("{base}/web/?sample&still#card=tokens", 390, 844, 2, true)
+        _ = try tab.eval(SHEET)
+        try tab.shot("{dir}/save-sheet-phone.png")
 
-    println("saved files")
-    try tab.open("{base}/web/?sample&seed=5#card=tokens", 1440, 900, 1, false)
+        println("saved files")
+        try tab.open("{base}/web/?sample&seed=5#card=tokens", 1440, 900, 1, false)
+    }
     let files = try json.parse(try tab.eval(FILES))
     for name in files.keys() {
         let bytes = from_base64((files.get(name.copy()) ?? Json.Null).as_str() ?? String()) ?? List<u8>()

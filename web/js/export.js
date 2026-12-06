@@ -24,6 +24,12 @@ const SHARE_HOLD = 4200; // the share card has more to read
 const LEAD = 560; // how much of that hold opens a loop, so its first frame is a finished card
 const COVER = 180, REVEAL = 240; // the wipe between cards
 const GUESS_AT = 2300; // when the viewer's guess is tapped in a saved card
+// Extra time a finished card can be given on top of that hold when it is saved as a GIF or video,
+// in ms: what a card saved on its own gets, what the last card of several in one file gets, and
+// the most that can be asked for.
+export const HOLDS = { each: 1000, last: 2000, max: 10000 };
+export const X_LIMIT = 140000; // the longest video X takes from a normal account
+const extra = (holds, card) => Math.max(0, Math.min(HOLDS.max, holds?.[card.id] || 0));
 
 const tick = () => new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -321,13 +327,15 @@ export function thumb(env, card, width = 144) {
 // loop: the frames close on themselves and open on the first card finished: the end of its hold,
 // the wipe that covers it, the other cards, then its entrance. Otherwise they start on the first
 // card's entrance and stop on the last card.
+// holds: { card id: ms } keeps a finished card up that much longer. The card goes on as it was:
+// its field keeps moving and nothing new is heard.
 // onEvent gets what would be heard and when: { t, sound } and { t, card, at }.
 // dry: nothing is painted; the clocks run only to learn those events.
 // pace(i): for frames shown as they are made. It waits until frame i is due and says how many
 // frames late it is; those are stepped over unpainted, so the frames keep to the clock.
-async function play(env, cards, { dt, scale, loop, emit, onProgress, signal, onEvent, pace, dry }) {
-  if (loop && cards.length === 1 && cards[0].id === 'share') return dry ? Math.round((SHARE_LOOP * 1000) / dt) * dt : shareLoop(env, { dt, scale, emit, onProgress, signal, pace });
-  const n = cards.map((c) => Math.max(2, Math.round(measureNow(env, c) / dt)));
+async function play(env, cards, { dt, scale, loop, holds, emit, onProgress, signal, onEvent, pace, dry }) {
+  if (loop && cards.length === 1 && cards[0].id === 'share') return dry ? shareFrames(holds, dt) * dt : shareLoop(env, { dt, scale, holds, emit, onProgress, signal, pace });
+  const n = cards.map((c) => Math.max(2, Math.round((measureNow(env, c) + extra(holds, c)) / dt)));
   const covers = Math.ceil(COVER / dt), lead = loop ? Math.min(Math.round(LEAD / dt), n[0] - 1) : 0;
   const total = n.reduce((a, b) => a + b, 0) + covers * (loop ? cards.length : cards.length - 1);
   const [canvas, ctx] = dry ? [] : canvasOf(W * scale, H * scale, { willReadFrequently: scale === 1 });
@@ -379,15 +387,17 @@ async function play(env, cards, { dt, scale, loop, emit, onProgress, signal, onE
   return total * dt;
 }
 
-// The share card alone has no entrance: its field turns once and the loop is seamless.
-async function shareLoop(env, { dt, scale, emit, onProgress, signal, pace }) {
+// The share card alone has no entrance: its field turns once and the loop is seamless. Held
+// longer, the field just keeps turning.
+const shareFrames = (holds, dt) => Math.round((SHARE_LOOP * 1000 + extra(holds, { id: 'share' })) / dt);
+async function shareLoop(env, { dt, scale, holds, emit, onProgress, signal, pace }) {
   const pick = env.used.share || {};
-  const n = Math.round((SHARE_LOOP * 1000) / dt);
+  const turn = Math.round((SHARE_LOOP * 1000) / dt), n = shareFrames(holds, dt);
   const [canvas, ctx] = canvasOf(W * scale, H * scale, { willReadFrequently: scale === 1 });
   for (let i = 0; i < n; i++) {
     if (signal?.aborted) throw stopped();
     if (pace) await pace(i);
-    await drawShare(canvas, env.data, pick.way, { showProject: pick.showProject !== false, scale: scale / 2, time: SHARE_T + (SHARE_LOOP * i) / n });
+    await drawShare(canvas, env.data, pick.way, { showProject: pick.showProject !== false, scale: scale / 2, time: SHARE_T + (SHARE_LOOP * i) / turn });
     await emit(canvas, ctx);
     onProgress?.((i + 1) / n);
     await tick();
@@ -396,9 +406,9 @@ async function shareLoop(env, { dt, scale, emit, onProgress, signal, pace }) {
 }
 
 // How long the frames of play() run, in ms, without playing them.
-function lengthNow(env, cards, loop, dt) {
-  if (loop && cards.length === 1 && cards[0].id === 'share') return Math.round((SHARE_LOOP * 1000) / dt) * dt;
-  const frames = cards.reduce((s, c) => s + Math.max(2, Math.round(measureNow(env, c) / dt)), 0) + Math.ceil(COVER / dt) * (loop ? cards.length : cards.length - 1);
+function lengthNow(env, cards, loop, dt, holds) {
+  if (loop && cards.length === 1 && cards[0].id === 'share') return shareFrames(holds, dt) * dt;
+  const frames = cards.reduce((s, c) => s + Math.max(2, Math.round((measureNow(env, c) + extra(holds, c)) / dt)), 0) + Math.ceil(COVER / dt) * (loop ? cards.length : cards.length - 1);
   return frames * dt;
 }
 
@@ -496,7 +506,7 @@ async function record(env, cards, way, o) {
     if (o.sound) {
       try {
         const events = [];
-        const ms = await play(env, cards, { dt, scale: way.scale, loop: o.loop, dry: true, onEvent: (e) => events.push(e), signal: o.signal });
+        const ms = await play(env, cards, { dt, scale: way.scale, loop: o.loop, holds: o.holds, dry: true, onEvent: (e) => events.push(e), signal: o.signal });
         const buffer = await soundBuffer(events, ms, { loop: o.loop });
         const AC = window.AudioContext || window.webkitAudioContext;
         if (buffer && AC) {
@@ -551,9 +561,10 @@ export const KINDS = {
 // ---- saving ------------------------------------------------------------------------------------
 
 // env: { data, flags, used, sample, lines, guesses }.
-// what: { cards, kind: 'png' | 'gif' | 'video', combined, sound }. `combined` makes one GIF or video
-// of the cards in order; otherwise each card is its own file. Resolves to the files, in order;
-// rejects with an AbortError when stopped.
+// what: { cards, kind: 'png' | 'gif' | 'video', combined, sound, small, holds }. `combined` makes one
+// GIF or video of the cards in order; otherwise each card is its own file. `holds` is
+// { card id: ms } of extra time for finished cards. Resolves to the files, in order; rejects with
+// an AbortError when stopped.
 export function exportSet(env, what, { onProgress, signal } = {}) {
   return alone(async () => {
     const { cards, kind } = what, K = KINDS[kind];
@@ -564,10 +575,11 @@ export function exportSet(env, what, { onProgress, signal } = {}) {
     // A video's extension follows what it came back as: MP4 once the server has finished it.
     const ext = (blob) => (kind === 'video' && blob.type ? (blob.type.includes('mp4') ? 'mp4' : 'webm') : K.ext());
     const file = (blob, name) => new File([blob], `${name}.${ext(blob)}`, { type: kind === 'video' && blob.type ? blob.type : K.type() });
-    const make = (list, progress) => (kind === 'gif' ? gifOf(env, list, { onProgress: progress, signal }) : videoOf(env, list, { onProgress: progress, signal, sound: what.sound, size }));
+    const holds = what.holds;
+    const make = (list, progress) => (kind === 'gif' ? gifOf(env, list, { onProgress: progress, signal, holds }) : videoOf(env, list, { onProgress: progress, signal, sound: what.sound, size, holds }));
     if (kind !== 'png' && what.combined && cards.length > 1) return [file(await make(cards, onProgress), base)];
     // One file a card. Progress runs on how long each card plays, so the bar moves evenly.
-    const weight = cards.map((c) => (kind === 'png' ? 1 : lengthNow(env, [c], true, 1000 / FPS)));
+    const weight = cards.map((c) => (kind === 'png' ? 1 : lengthNow(env, [c], true, 1000 / FPS, holds)));
     const all = weight.reduce((a, b) => a + b, 0);
     const files = [];
     let before = 0;
@@ -586,7 +598,7 @@ export function exportSet(env, what, { onProgress, signal } = {}) {
 
 // One card, one file.
 export async function exportCard(env, card, kind, opts) {
-  return (await exportSet(env, { cards: [card], kind, sound: opts?.sound }, opts))[0];
+  return (await exportSet(env, { cards: [card], kind, sound: opts?.sound, holds: opts?.holds }, opts))[0];
 }
 
 // What a save would come to before it is made: { ms, bytes, files, live }. `live` means the video
@@ -601,8 +613,8 @@ export function estimate(env, what) {
     const dt = kind === 'gif' ? GIF_MS : 1000 / FPS;
     const one = what.combined && cards.length > 1;
     let ms = 0;
-    if (one) ms = lengthNow(env, cards, kind === 'gif', dt);
-    else for (const c of cards) { ms += lengthNow(env, [c], true, dt); await tick(); }
+    if (one) ms = lengthNow(env, cards, kind === 'gif', dt, what.holds);
+    else for (const c of cards) { ms += lengthNow(env, [c], true, dt, what.holds); await tick(); }
     const rate = kind === 'gif' ? BYTES.gifPerSecond : BYTES.videoPerSecond[what.small ? 'small' : 'full'] + (what.sound ? BYTES.soundPerSecond : 0);
     return { ms, bytes: (ms / 1000) * rate, files: one ? 1 : cards.length, live: !!way?.live };
   });

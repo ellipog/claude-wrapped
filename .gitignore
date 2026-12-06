@@ -31,3 +31,7 @@ node_modules/
 !/docs/sound/outro.wav
 !/docs/sound/right.wav
 !/docs/sound/wrong.wav
+
+# What `calx build collector/wrapped.calx` leaves in the folder it runs from.
+/wrapped
+/wrapped.exe

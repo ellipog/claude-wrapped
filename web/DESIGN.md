@@ -164,10 +164,20 @@ A row sits under the stage: Picture, GIF, Video and More. On a desktop it hangs 
 
 More opens the sheet: every card as a small picture to tick (All, None, This one), the format, a file each or one GIF or video of the cards in order with the story's wipe between them, the video's size and sound, and the answer to play on a card that asks for one. The foot of the sheet says how many cards, how long and about how big before anything is made, then shows progress and Cancel. Several files are handed over as one zip. On a touch screen that can share files they go to the share sheet instead; if the sheet is dismissed, or the browser wants a fresh tap, the files wait in the row with Share and Save.
 
+A finished card stays up 1.9 s before the next wipe (the share card 4.2 s). In a GIF or video it can stay longer, so there is time to read it in a post:
+
+| Where | Hold |
+| --- | --- |
+| the row's GIF and Video | +1 s |
+| the sheet, a file each | +1 s on every card |
+| the sheet, one file | +2 s on the last card, +0 s on the others |
+
+In the sheet every picked card has a stepper across the foot of its picture, from +0 s to +10 s, and a row sets the hold at the end of a file with one press (+0, +1, +2, +3 or +5 s): Hold last when the cards are one file, Hold when each is its own. While a card is held its field keeps moving and its bed keeps playing; nothing new is heard. One video longer than 2:20, the most X takes from a normal account, gets `! X takes 2:20` under its length.
+
 How a file is made (`js/export.js`): the card is mounted again off screen on a fixed stage of 540 × 960 CSS px with 3 px cells, whatever the screen, by the same code that mounts it in the story. Its clocks are then turned by hand: the story clock that drives tickers and bars, every CSS animation and transition (paused, its time set for each frame), the field and the wipes. Each frame is painted from that DOM by `js/paint.js`, which reads boxes and glyph positions back from the browser's layout and redraws them on a canvas, so nothing is recorded from the screen and the same card gives the same file. Glyphs are snapped to whole pixels, which is the one place a saved picture is sharper than the screen. A card that waits for the viewer plays with the answer they gave, tapped for them 2.3 s in; the copy is the copy on screen.
 
 - GIF: `js/gif.js`. Each frame stores only the box that changed, with the unchanged pixels inside it transparent.
-- Video: WebCodecs H.264 into an MP4 written by `js/mp4.js`, as fast as the machine goes. The sound is the list of what would be heard and when, played through the story's own engine on an offline context (`js/audio.js`) and encoded as AAC where the browser can, Opus otherwise. Without WebCodecs (Firefox on Android, any browser on a page that isn't served over HTTPS or from localhost) the frames are played at their real speed into a canvas and the browser's recorder takes them down, as MP4 or WebM, with the same soundtrack played into the recording.
+- Video: WebCodecs H.264 into an MP4 written by `js/mp4.js`, as fast as the machine goes. The sound is the list of what would be heard and when, played through the story's own engine on an offline context (`js/audio.js`) and encoded as AAC where the browser can, Opus otherwise. Without WebCodecs (Firefox on Android, any browser on a page that isn't served over HTTPS or from localhost) the frames are played at their real speed into a canvas and the browser's recorder takes them down, as MP4 or WebM, with the same soundtrack played into the recording. Where the local server is behind the page, the file then goes to `api/finish`, which has ffmpeg re-encode it as H.264 High and AAC with the index first, the form X and phones want; without that server the browser's file is kept.
 - Zip: `js/zip.js`, stored, not squeezed.
 
 In the dashboard every panel has a save button (PNG at two pixels to the CSS px) and Save all gives every panel in a zip.
