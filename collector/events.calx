@@ -1,0 +1,322 @@
+// Turns the store's rows into one list of requests, each counted once.
+//
+// The proxy has seen every request since it started (11 Nov), with latency and the account, but
+// not which app or project sent it. The Claude Code logs and T3's usage caches know the project,
+// session and app. A proxy event and a log record are the same request when they have the same
+// model, output, cache read and cache write tokens within 20 minutes of each other; the nearest
+// unclaimed one wins. Before the proxy started, the log records are the requests. The proxy's
+// own imported T3 turns fill in what neither has.
+import std.sqlite.{Database, Value}
+import util.{match_key}
+
+pub struct Ev {
+    pub ts: i64
+    pub src: String
+    pub machine: String
+    pub model: String
+    pub effort: String
+    pub input: i64
+    pub output: i64
+    pub reasoning: i64
+    pub cread: i64
+    pub cwrite: i64
+    pub cwrite_1h: i64
+    pub latency: i64
+    pub ttft: i64
+    pub failed: i64
+    pub status: i64
+    pub account: String
+    pub auth: String
+    pub app: String
+    pub project: String
+    pub session: String
+    pub tools: i64
+    pub sidechain: i64
+    pub matched: bool
+    pub cost: f64
+}
+
+pub struct MatchStat {
+    pub src: String
+    pub records: i64       // log records inside the proxy's time
+    pub matched: i64
+}
+
+pub struct Loaded {
+    pub events: List<Ev>
+    pub proxy_events: i64
+    pub proxy_matched: i64
+    pub proxy_start: i64
+    pub by_source: List<MatchStat>
+    pub log_unmatched_after: i64
+    pub t3_rows: i64
+    pub t3_added: i64
+    pub canon: Map<String, String>    // lower-case project name -> the spelling used
+    pub by_account: List<MatchStat>   // proxy events per account label, and how many matched
+}
+
+const MATCH_MS: i64 = 20 * 60000
+
+fn row_ev(row: List<Value>) -> Ev {
+    return Ev {
+        src: row[0].as_text() ?? String(),
+        machine: row[1].as_text() ?? String(),
+        ts: row[2].as_int() ?? 0,
+        model: row[3].as_text() ?? String(),
+        effort: row[4].as_text() ?? String(),
+        input: row[5].as_int() ?? 0,
+        output: row[6].as_int() ?? 0,
+        reasoning: row[7].as_int() ?? 0,
+        cread: row[8].as_int() ?? 0,
+        cwrite: row[9].as_int() ?? 0,
+        cwrite_1h: row[10].as_int() ?? 0,
+        latency: row[11].as_int() ?? 0,
+        ttft: row[12].as_int() ?? 0,
+        failed: row[13].as_int() ?? 0,
+        status: row[14].as_int() ?? 0,
+        account: row[15].as_text() ?? String(),
+        app: row[16].as_text() ?? String(),
+        project: row[17].as_text() ?? String(),
+        session: row[18].as_text() ?? String(),
+        auth: row[19].as_text() ?? String(),
+        tools: row[20].as_int() ?? 0,
+        sidechain: row[21].as_int() ?? 0,
+        matched: false,
+        cost: row[22].as_real() ?? 0.0,
+    }
+}
+
+const COLS: str = "src, machine, ts, model, effort, input, output, reasoning, cread, cwrite, cwrite_1h, latency, ttft, failed, status, account, app, project, session, msg, tools, sidechain, cost"
+
+// The index of the first time in `times` at or after `t`.
+fn lower_bound(times: List<(i64, usize)>, t: i64) -> usize {
+    var lo: usize = 0
+    var hi: usize = times.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if times[mid].0 < t {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// The nearest unclaimed record with this key within MATCH_MS of `t`, claimed.
+fn claim(index: Map<String, List<(i64, usize)>>, claimed: mut List<bool>, key: String, t: i64, window: i64) -> usize? {
+    let times = index.find(key) else {
+        return none
+    }
+    let start = lower_bound(times, t - window)
+    var best: usize? = none
+    var best_d: i64 = window + 1
+    var i = start
+    while i < times.len() {
+        let (rt, idx) = times[i]
+        if rt > t + window {
+            break
+        }
+        if not claimed[idx] {
+            let d = if rt > t { rt - t } else { t - rt }
+            if d < best_d {
+                best_d = d
+                best = some(idx)
+            }
+        }
+        i += 1
+    }
+    if let b = best {
+        claimed[b] = true
+    }
+    return best
+}
+
+pub fn load(db: Database, from_ms: i64, to_ms: i64) -> Loaded ! Error {
+    // Log records: Claude Code logs first, then the usage caches, one per message id.
+    var logs: List<Ev> = []
+    var by_msg = Map<String, bool>()
+    for row in try db.query("SELECT {COLS} FROM req WHERE (src LIKE 'cc:%' OR src LIKE 'scan:%') AND ts >= ? AND ts < ? ORDER BY CASE WHEN src LIKE 'cc:%' THEN 0 ELSE 1 END, ts", [Value.Int(from_ms), Value.Int(to_ms)]) {
+        let msg = row[19].as_text() ?? String()
+        if not msg.is_empty() {
+            if by_msg.contains(msg.copy()) {
+                continue
+            }
+            by_msg.insert(msg, true)
+        }
+        var e = row_ev(row)
+        e.auth = String()
+        logs.push(e)
+    }
+    var proxy: List<Ev> = []
+    for row in try db.query("SELECT {COLS} FROM req WHERE src = 'proxy' AND ts >= ? AND ts < ? ORDER BY ts", [Value.Int(from_ms), Value.Int(to_ms)]) {
+        proxy.push(row_ev(row))
+    }
+    var t3rows: List<Ev> = []
+    for row in try db.query("SELECT {COLS} FROM req WHERE src = 'proxy-t3' AND ts >= ? AND ts < ? ORDER BY ts", [Value.Int(from_ms), Value.Int(to_ms)]) {
+        t3rows.push(row_ev(row))
+    }
+    var proxy_start: i64 = to_ms
+    if not proxy.is_empty() {
+        proxy_start = proxy[0].ts
+    }
+    // Index the log records by key, each list sorted by time.
+    var index = Map<String, List<(i64, usize)>>()
+    for i in 0usize..logs.len() {
+        let l = logs[i].copy()
+        let k = match_key(l.model.copy(), l.output, l.cread, l.cwrite)
+        if let lst = mut index.find(k.copy()) {
+            lst.push((l.ts, i))
+        } else {
+            index.insert(k, [(l.ts, i)])
+        }
+    }
+    for lst in mut index.values() {
+        lst.sort_by_key(|x| x.0)
+    }
+    var claimed: List<bool> = []
+    for _ in 0usize..logs.len() {
+        claimed.push(false)
+    }
+    var events: List<Ev> = []
+    var matched: i64 = 0
+    var acct = Map<String, MatchStat>()
+    for p in proxy {
+        var e = p.copy()
+        if e.failed == 0 {
+            if let idx = claim(index, mut claimed, match_key(e.model.copy(), e.output, e.cread, e.cwrite), e.ts, MATCH_MS) {
+                let l = logs[idx].copy()
+                e.project = l.project
+                e.app = l.app
+                e.session = l.session
+                e.machine = l.machine
+                e.tools = l.tools
+                e.sidechain = l.sidechain
+                e.cwrite_1h = l.cwrite_1h
+                if e.effort.is_empty() {
+                    e.effort = l.effort
+                }
+                e.src = "proxy+{l.src}"
+                e.matched = true
+                matched += 1
+            }
+        }
+        if e.failed == 0 {
+            if let s = mut acct.find(e.account.copy()) {
+                s.records += 1
+                if e.matched {
+                    s.matched += 1
+                }
+            } else {
+                acct.insert(e.account.copy(), MatchStat { src: e.account.copy(), records: 1, matched: if e.matched { 1 } else { 0 } })
+            }
+        }
+        if not e.matched {
+            e.machine = String()
+            // Requests the proxy saw but no log has: assume the 1h cache T3 and Claude Code use.
+            e.cwrite_1h = e.cwrite
+        }
+        events.push(e)
+    }
+    // The proxy's imported T3 turns are records the proxy didn't count. Those a log has too are
+    // that log record; the rest are added as they are.
+    var t3_added: i64 = 0
+    var t3_claimed: List<bool> = []
+    for _ in 0usize..logs.len() {
+        t3_claimed.push(false)
+    }
+    var log_from_t3: List<bool> = []
+    for _ in 0usize..logs.len() {
+        log_from_t3.push(false)
+    }
+    for t in t3rows {
+        if let idx = claim(index, mut t3_claimed, match_key(t.model.copy(), t.output, t.cread, t.cwrite), t.ts, 120000) {
+            log_from_t3[idx] = true
+        } else {
+            var e = t.copy()
+            e.cwrite_1h = e.cwrite
+            events.push(e)
+            t3_added += 1
+        }
+    }
+    // Log records: before the proxy started they are the requests. After it, a source whose records
+    // mostly matched went through the proxy, so its few unmatched ones are proxy events that didn't
+    // match and are left out. A source that mostly didn't match (the work profile signs in on its
+    // own) went around the proxy, so all its records count. Records the proxy's T3 imports name
+    // count too.
+    var stats = Map<String, MatchStat>()
+    for i in 0usize..logs.len() {
+        let l = logs[i].copy()
+        if l.ts >= proxy_start {
+            if let s = mut stats.find(l.src.copy()) {
+                s.records += 1
+                if claimed[i] {
+                    s.matched += 1
+                }
+            } else {
+                stats.insert(l.src.copy(), MatchStat { src: l.src.copy(), records: 1, matched: if claimed[i] { 1 } else { 0 } })
+            }
+        }
+    }
+    var unmatched_after: i64 = 0
+    for i in 0usize..logs.len() {
+        if claimed[i] {
+            continue
+        }
+        let l = logs[i].copy()
+        var around = false
+        if let s = stats.find(l.src.copy()) {
+            around = s.matched * 2 < s.records
+        }
+        if l.ts < proxy_start or log_from_t3[i] or around {
+            events.push(l)
+        } else {
+            unmatched_after += 1
+        }
+    }
+    // Sources with nothing to match against (claude.ai chats, converted requests) count as they are.
+    for row in try db.query("SELECT {COLS} FROM req WHERE (src LIKE 'claude-ai:%' OR src LIKE 'requests:%' OR src LIKE 'codex:%') AND ts >= ? AND ts < ?", [Value.Int(from_ms), Value.Int(to_ms)]) {
+        var e = row_ev(row)
+        e.auth = String()
+        events.push(e)
+    }
+    events.sort_by_key(|e| e.ts)
+    // One spelling per project: "Minecraft" and "minecraft" are the same folder seen from two places.
+    var counts = Map<String, i64>()
+    for e in events {
+        if let c = mut counts.find(e.project.copy()) {
+            c += 1
+        } else {
+            counts.insert(e.project.copy(), 1)
+        }
+    }
+    var canon = Map<String, String>()
+    var canon_n = Map<String, i64>()
+    for (name, n) in counts {
+        let low = name.to_lower_root()
+        var better = true
+        if let best = canon_n.find(low.copy()) {
+            better = n > best
+        }
+        if better {
+            canon.insert(low.copy(), name.copy())
+            canon_n.insert(low, n)
+        }
+    }
+    for e in mut events {
+        if let c = canon.find(e.project.to_lower_root()) {
+            e.project = c.copy()
+        }
+    }
+    var by_source: List<MatchStat> = []
+    for (_, s) in stats {
+        by_source.push(s.copy())
+    }
+    by_source.sort_by(|a, b| b.records.cmp(a.records))
+    var by_account: List<MatchStat> = []
+    for (_, s) in acct {
+        by_account.push(s.copy())
+    }
+    by_account.sort_by(|a, b| b.records.cmp(a.records))
+    return Loaded { events: events, proxy_events: i64.wrap(proxy.len()), proxy_matched: matched, proxy_start: proxy_start, by_source: by_source, log_unmatched_after: unmatched_after, t3_rows: i64.wrap(t3rows.len()), t3_added: t3_added, canon: canon, by_account: by_account }
+}

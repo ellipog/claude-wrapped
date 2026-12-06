@@ -1,0 +1,227 @@
+// CLIProxyAPI usage, pulled from the VPS into data/raw/vps/usage: every request since 11 Nov
+// (events.jsonl), the T3 turns the dashboard imported from before that (t3-imports.jsonl), and
+// the rate-limit readings and free resets per account.
+import std.fs.{read_text, exists}
+import std.json.{Json, parse}
+import std.sqlite.{Database, Value}
+import req.{new_req, req_insert, put_req}
+import store.{clear_source, set_source, mark_source}
+import util.{iso_ms, account_label, str_at, int_at, f64_at, now_ms, parse_or_null}
+
+fn num(items: List<Json>, i: usize) -> i64 {
+    if i >= items.len() {
+        return 0
+    }
+    return items[i].as_i64() ?? 0
+}
+
+fn text(items: List<Json>, i: usize) -> String {
+    if i >= items.len() {
+        return String()
+    }
+    return items[i].as_str() ?? String()
+}
+
+// [timestamp, model, auth_index, provider, input, output, reasoning, cached, cache_read,
+//  cache_creation, latency_ms, ttft_ms, failed, status_code, stream, endpoint, effort, source]
+fn read_events(db: Database, path: String, words: List<String>) ! Error {
+    let src = String("proxy")
+    try clear_source(db, ["req"], src.copy())
+    let body = try read_text(path) ?? String()
+    try db.begin()
+    let st = try req_insert(db)
+    var n: i64 = 0
+    var first: i64 = 0
+    var last: i64 = 0
+    var bad: i64 = 0
+    for line in body.lines() {
+        if line.is_empty() {
+            continue
+        }
+        let j = match parse(line.copy()) {
+            ok(v) => v,
+            err(_) => {
+                bad += 1
+                continue
+            },
+        }
+        if let Json.Array(a) = j {
+            var r = new_req(src.copy(), String("vps"))
+            r.ts = iso_ms(text(a, 0))
+            r.model = text(a, 1)
+            r.input = num(a, 4)
+            r.output = num(a, 5)
+            r.reasoning = num(a, 6)
+            let cached = num(a, 7)
+            r.cwrite = num(a, 9)
+            // The proxy's cached_tokens holds the cache write on a conversation's first request, so
+            // it only counts as a cache read when it isn't that (as vps-dashboard reads it).
+            r.cread = num(a, 8)
+            if r.cread == 0 and cached != r.cwrite {
+                r.cread = cached
+            }
+            r.latency = num(a, 10)
+            r.ttft = num(a, 11)
+            r.failed = num(a, 12)
+            r.status = num(a, 13)
+            r.effort = text(a, 16)
+            r.account = account_label(text(a, 17), words.copy())
+            r.msg = text(a, 2)    // for proxy rows, msg holds the auth_index, which limits are keyed by
+            if r.ts <= 0 {
+                bad += 1
+                continue
+            }
+            try put_req(st, r)
+            n += 1
+            if first == 0 or r.ts < first {
+                first = r.ts
+            }
+            if r.ts > last {
+                last = r.ts
+            }
+        }
+    }
+    st.finish()
+    try db.commit()
+    var note = String()
+    if bad > 0 {
+        note = "{bad} lines skipped"
+    }
+    try set_source(db, src, String("Proxy events"), n, first, last, String("ok"), note, now_ms())
+}
+
+// [t_ms, model, auth_index, input, output, reasoning, cache_read, cache_write, latency_ms,
+//  ttft_ms, failed, status_code, effort, source]
+fn read_t3_imports(db: Database, path: String) ! Error {
+    let src = String("proxy-t3")
+    try clear_source(db, ["req"], src.copy())
+    let body = try read_text(path) ?? String()
+    try db.begin()
+    let st = try req_insert(db)
+    var n: i64 = 0
+    var first: i64 = 0
+    var last: i64 = 0
+    for line in body.lines() {
+        if let Json.Array(a) = parse_or_null(line.copy()) {
+            let origin = text(a, 13)
+            var machine = String("windows")
+            if origin.contains("vps") {
+                machine = String("vps")
+            }
+            var r = new_req(src.copy(), machine)
+            r.ts = num(a, 0)
+            r.model = text(a, 1)
+            r.input = num(a, 3)
+            r.output = num(a, 4)
+            r.reasoning = num(a, 5)
+            r.cread = num(a, 6)
+            r.cwrite = num(a, 7)
+            r.effort = text(a, 12)
+            r.app = String("T3 Code")
+            if r.ts <= 0 {
+                continue
+            }
+            try put_req(st, r)
+            n += 1
+            if first == 0 or r.ts < first {
+                first = r.ts
+            }
+            if r.ts > last {
+                last = r.ts
+            }
+        }
+    }
+    st.finish()
+    try db.commit()
+    try set_source(db, src, String("Imported T3 turns (proxy)"), n, first, last, String("ok"), String(), now_ms())
+}
+
+// [timestamp, auth_index, {header: value}]: one line each time an account's limits moved.
+fn read_limits(db: Database, path: String) ! Error {
+    _ = try db.execute(String("DELETE FROM limit_reading"))
+    let body = try read_text(path) ?? String()
+    try db.begin()
+    let st = try db.prepare(String("INSERT INTO limit_reading VALUES (?, ?, ?, ?, ?, ?)"))
+    let pre = "anthropic-ratelimit-unified-"
+    let suf = "-utilization"
+    var n: i64 = 0
+    var first: i64 = 0
+    var last: i64 = 0
+    for line in body.lines() {
+        if let Json.Array(a) = parse_or_null(line.copy()) {
+            if a.len() < 3 {
+                continue
+            }
+            let ts = iso_ms(text(a, 0))
+            let acct = text(a, 1)
+            let h = a[2].copy()
+            for k in h.keys() {
+                if k.starts_with(pre) and k.ends_with(suf) and k.len() > pre.len() + suf.len() {
+                    let win = k[pre.len()..k.len() - suf.len()].copy()
+                    try st.bind_int(1, ts)
+                    try st.bind_text(2, acct.copy())
+                    try st.bind_text(3, win.copy())
+                    try st.bind_real(4, f64_at(h, "/{k}"))
+                    try st.bind_int(5, int_at(h, "/{pre}{win}-reset"))
+                    try st.bind_text(6, str_at(h, "/{pre}{win}-status"))
+                    _ = try st.run()
+                    n += 1
+                }
+            }
+            if first == 0 or ts < first {
+                first = ts
+            }
+            if ts > last {
+                last = ts
+            }
+        }
+    }
+    st.finish()
+    try db.commit()
+    try set_source(db, String("limits"), String("Rate-limit readings"), n, first, last, String("ok"), String(), now_ms())
+}
+
+// offers.json: per account, the free limit resets it was granted and how many are left.
+fn read_offers(db: Database, path: String) ! Error {
+    _ = try db.execute(String("DELETE FROM offer"))
+    let body = try read_text(path) ?? String()
+    let j = try parse(body)
+    var n: i64 = 0
+    for acct in j.keys() {
+        let a = j.get(acct.copy()) ?? Json.Null
+        let tier = str_at(a, "/status/event_props/tier")
+        let grants = a.pointer("/status/grants") ?? Json.Null
+        var i: usize = 0
+        while i < grants.len() {
+            let g = grants.at(i) ?? Json.Null
+            i += 1
+            _ = try db.execute(String("INSERT INTO offer VALUES (?, ?, ?, ?, ?, ?, ?, ?)"), [Value.Text(acct.copy()), Value.Text(str_at(g, "/id")), Value.Text(str_at(g, "/label")), Value.Int(int_at(g, "/resets_total")), Value.Int(int_at(g, "/resets_left")), Value.Text(str_at(g, "/starts_at")), Value.Text(str_at(g, "/ends_at")), Value.Text(tier.copy())])
+            n += 1
+        }
+        if grants.len() == 0 {
+            _ = try db.execute(String("INSERT INTO offer VALUES (?, '', '', 0, 0, '', '', ?)"), [Value.Text(acct.copy()), Value.Text(tier.copy())])
+        }
+    }
+    try set_source(db, String("offers"), String("Free limit resets"), n, 0, 0, String("ok"), String(), now_ms())
+}
+
+pub fn extract_proxy(db: Database, dir: String, words: List<String>) ! Error {
+    let events = "{dir}/events.jsonl"
+    if not exists(events.copy()) {
+        try mark_source(db, String("proxy"), String("Proxy events"), String("missing"), "no {events}; run wrapped pull")
+        return
+    }
+    try read_events(db, events, words)
+    let t3 = "{dir}/t3-imports.jsonl"
+    if exists(t3.copy()) {
+        try read_t3_imports(db, t3)
+    }
+    let lim = "{dir}/limits-history.jsonl"
+    if exists(lim.copy()) {
+        try read_limits(db, lim)
+    }
+    let off = "{dir}/offers.json"
+    if exists(off.copy()) {
+        try read_offers(db, off)
+    }
+}

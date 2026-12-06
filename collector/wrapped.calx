@@ -1,0 +1,244 @@
+// Claude Wrapped: reads your Claude usage from everywhere wrapped.toml lists, keeps it in
+// data/store.sqlite, and builds data/wrapped.json for the story and dashboard in web/.
+//
+//   calx run --release collector/wrapped.calx -- <command>
+//
+//   setup [--force]   find Claude data on this machine and write wrapped.toml
+//   refresh           pull remote sources, extract everything, build wrapped.json
+//   serve [--port N] [--bind ADDR]   open the story on http://127.0.0.1:8787/
+//   status            what each source gave last time
+//   pull              copy sources that have `ssh =` into data/raw
+//   extract [source]  read sources into the store: all, a kind (cc, t3, claude-ai, requests,
+//                     proxy, github), or one id such as cc:laptop
+//   build             match and count everything into data/wrapped.json
+//   import <archive> <machine>   unpack an export from another machine (scripts/export-*)
+//   synth [out]       write the synthetic sample (sample/wrapped.sample.json)
+//
+// Run it from the repo root. Everything it writes is under data/, which git ignores.
+import std.env.{args}
+import std.fs.{write_text, make_dir_all, exists}
+import std.process.{exit, Command}
+import std.sqlite.{Database}
+import synth.{synthetic}
+import store.{open_store}
+import config.{Config, SourceConf, load_config, sources, local_path, source_id, work_words, github_owners, github_enabled, expand}
+import src_proxy.{extract_proxy}
+import src_cc.{extract_cc, CcRoot}
+import src_t3.{extract_t3, T3Db}
+import src_scan.{extract_scan, ScanFile}
+import src_claudeai.{extract_claudeai}
+import src_requests.{extract_requests}
+import src_codex.{extract_codex}
+import src_github.{extract_github}
+import pull.{pull_source}
+import build.{build, BuildOpts}
+import serve.{serve}
+import setup.{detect, write_config}
+import util.{iso_local, zone}
+
+const CONFIG: str = "wrapped.toml"
+
+fn usage() -> never {
+    eprintln("usage: wrapped setup | refresh | serve [--port N] [--bind ADDR] | status | pull | extract [source] | build | import <archive> <machine> | synth [out]")
+    exit(2)
+}
+
+fn wants(only: String, id: String, group: str) -> bool {
+    return only.is_empty() or only == id or only == group
+}
+
+// A file source pulled over SSH sits in its folder under data/raw.
+fn file_path(s: SourceConf, name: str) -> String {
+    if s.ssh.is_empty() {
+        return local_path(s.copy())
+    }
+    return "{local_path(s.copy())}/{name}"
+}
+
+fn extract_all(db: Database, c: Config, only: String) ! Error {
+    let words = work_words(c.copy())
+    let srcs = sources(c.copy())
+    // GitHub first: its repo names help name the log folders that have no paths in them.
+    if github_enabled(c.copy()) and wants(only.copy(), String("github"), "github") {
+        println("extracting github")
+        try extract_github(db, github_owners(c.copy()), c.year)
+    }
+    for s in srcs {
+        if s.kind == "cliproxy" and wants(only.copy(), String("proxy"), "proxy") {
+            println("extracting proxy events from {s.machine}")
+            try extract_proxy(db, local_path(s.copy()), words.copy())
+        }
+    }
+    // T3 next: its threads name projects for the logs.
+    for s in srcs {
+        let id = source_id(s.copy())
+        if s.kind == "t3" and wants(only.copy(), id.copy(), "t3") {
+            println("extracting {id}")
+            let dir = local_path(s.copy())
+            try extract_t3(db, T3Db { src: id.copy(), label: "T3 threads ({s.label})", machine: s.machine.copy(), path: "{dir}/statev2.sqlite", words: words.copy() })
+        }
+    }
+    for s in srcs {
+        let id = source_id(s.copy())
+        if s.kind == "claude-code" and wants(only.copy(), id.copy(), "cc") {
+            println("extracting {id}")
+            try extract_cc(db, CcRoot { src: id.copy(), label: "Claude Code logs ({s.label})", machine: s.machine.copy(), dir: local_path(s.copy()), work: s.work, words: words.copy() })
+        }
+    }
+    for s in srcs {
+        let id = source_id(s.copy())
+        if s.kind == "t3" {
+            let sid = "scan:{id.trim_prefix("t3:")}"
+            if wants(only.copy(), sid.copy(), "scan") {
+                println("extracting {sid}")
+                try extract_scan(db, ScanFile { src: sid, label: "T3 usage cache ({s.label})", machine: s.machine.copy(), dir: local_path(s.copy()), words: words.copy() })
+            }
+        }
+        if s.kind == "claude-ai" and wants(only.copy(), id.copy(), "claude-ai") {
+            println("extracting {id}")
+            try extract_claudeai(db, id.copy(), "claude.ai chats ({s.label})", s.machine.copy(), file_path(s.copy(), "conversations.json"), words.copy())
+        }
+        if s.kind == "codex" and wants(only.copy(), id.copy(), "codex") {
+            println("extracting {id}")
+            try extract_codex(db, id.copy(), "Codex logs ({s.label})", s.machine.copy(), local_path(s.copy()), words.copy(), s.work)
+        }
+        if s.kind == "requests" and wants(only.copy(), id.copy(), "requests") {
+            println("extracting {id}")
+            try extract_requests(db, id.copy(), s.label.copy(), s.machine.copy(), file_path(s.copy(), "requests.jsonl"), words.copy(), s.work)
+        }
+    }
+}
+
+fn build_opts(c: Config) -> BuildOpts {
+    var labels = Map<String, String>()
+    var rates: List<String> = []
+    for s in sources(c.copy()) {
+        if not labels.contains(s.machine.copy()) {
+            labels.insert(s.machine.copy(), s.label.copy())
+        }
+        if s.kind == "t3" {
+            rates.push("{local_path(s.copy())}/usage-model-rates.json")
+        }
+    }
+    if not c.prices.is_empty() {
+        rates.push(expand(c.prices.copy()))
+    }
+    return BuildOpts { tz: c.tz.copy(), year: c.year, labels: labels, rate_files: rates, plan_usd_per_month: c.plan_usd_per_month }
+}
+
+fn status(db: Database, tz: String) ! Error {
+    let z = zone(tz)
+    for row in try db.query(String("SELECT src, label, rows, first, last, status, note FROM source_info ORDER BY src")) {
+        let first = iso_local(z, row[3].as_int() ?? 0)
+        let last = iso_local(z, row[4].as_int() ?? 0)
+        let range = if first.is_empty() { String() } else { "{first[..10]} .. {last[..10]}" }
+        println("{row[0]:<22} {row[5]:<8} {row[2]:>8}  {range:<24} {row[6]}")
+    }
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.is_empty() {
+        usage()
+    }
+    let cmd = a[0].copy()
+    if cmd == "synth" {
+        var out = String("sample/wrapped.sample.json")
+        if a.len() > 1 {
+            out = a[1].copy()
+        }
+        let w = synthetic(20261206)
+        try write_text(out.copy(), w.to_json_text())
+        println("wrote {out}")
+        return
+    }
+    if cmd == "setup" {
+        let force = a.len() > 1 and a[1] == "--force"
+        let (tz, found, gh) = detect()
+        println("time zone: {tz}")
+        for f in found {
+            println("found {f.kind:<12} {f.label:<24} {f.path}")
+        }
+        if found.is_empty() {
+            println("found no Claude data here; see AGENTS.md for other machines and exports")
+        }
+        println("GitHub through gh: {if gh { "signed in" } else { "not signed in (gh auth login)" }}")
+        if exists(String(CONFIG)) and not force {
+            println("{CONFIG} is already there; kept it (setup --force rewrites it)")
+            return
+        }
+        try write_config(String(CONFIG), tz, 2026, found, gh)
+        println("wrote {CONFIG}; next: wrapped refresh, then wrapped serve")
+        return
+    }
+    if cmd == "serve" {
+        var port: u16 = 8787
+        var bind = String("127.0.0.1")
+        var i: usize = 1
+        while i + 1 < a.len() {
+            if a[i] == "--port" {
+                port = u16.parse(a[i + 1].copy()) ?? 8787
+            } else if a[i] == "--bind" {
+                bind = a[i + 1].copy()
+            }
+            i += 2
+        }
+        try serve(port, bind)
+        return
+    }
+    try make_dir_all(String("data"))
+    if cmd == "import" {
+        if a.len() < 3 {
+            usage()
+        }
+        let dir = "data/import/{a[2]}"
+        try make_dir_all(dir.copy())
+        // bsdtar reads zips and tarballs alike (Windows ships it as tar); GNU tar and unzip as fallbacks.
+        var done = false
+        for tool in ["bsdtar", "tar"] {
+            if not done {
+                done = match Command.new(String(tool)).args(["-xf", a[1].copy(), "-C", dir.copy()]).output() { ok(o) => o.status.success(), err(_) => false }
+            }
+        }
+        if not done and a[1].ends_with(".zip") {
+            done = match Command.new(String("unzip")).args(["-o", "-q", a[1].copy(), "-d", dir.copy()]).output() { ok(o) => o.status.success(), err(_) => false }
+        }
+        if not done {
+            eprintln("couldn't unpack {a[1]}: install bsdtar (libarchive-tools) or unzip")
+            exit(1)
+        }
+        println("unpacked into {dir}; run wrapped refresh to count it")
+        return
+    }
+    let c = try load_config(String(CONFIG))
+    if cmd == "pull" or cmd == "refresh" {
+        for s in sources(c.copy()) {
+            if not s.ssh.is_empty() {
+                println("  {pull_source(s.copy())}")
+            }
+        }
+    }
+    if cmd == "extract" or cmd == "refresh" {
+        let db = try open_store(String("data/store.sqlite"))
+        var only = String()
+        if cmd == "extract" and a.len() > 1 {
+            only = a[1].copy()
+        }
+        try extract_all(db, c.copy(), only)
+        try db.close()
+    }
+    if cmd == "build" or cmd == "refresh" {
+        let db = try open_store(String("data/store.sqlite"))
+        try build(db, String("data/wrapped.json"), build_opts(c.copy()))
+        try db.close()
+        println("wrote data/wrapped.json")
+    }
+    if cmd == "status" {
+        let db = try open_store(String("data/store.sqlite"))
+        try status(db, c.tz.copy())
+        try db.close()
+    }
+    if cmd != "pull" and cmd != "refresh" and cmd != "extract" and cmd != "build" and cmd != "status" {
+        usage()
+    }
+}

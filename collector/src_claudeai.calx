@@ -1,0 +1,122 @@
+// claude.ai chats, from the data export (Settings > Privacy > Export data): conversations.json,
+// either on its own or in the export's zip. The export has the text of each message but no token
+// counts, so tokens are estimated at 4 characters each: a reply's output is its own text, and its
+// input is the whole conversation before it. Rows are marked as estimates in the source's note.
+import std.fs.{read_text, exists}
+import std.json.{Json, parse}
+import std.process.{Command}
+import std.sqlite.{Database, Value}
+import req.{new_req, req_insert, put_req}
+import store.{clear_source, set_source, mark_source}
+import util.{iso_ms, str_at, is_work, now_ms}
+
+fn message_chars(m: Json) -> i64 {
+    var n = i64.wrap(str_at(m, String("/text")).len())
+    if n == 0 {
+        let content = m.get(String("content")) ?? Json.Null
+        var i: usize = 0
+        while i < content.len() {
+            let c = content.at(i) ?? Json.Null
+            i += 1
+            n += i64.wrap(str_at(c, String("/text")).len())
+        }
+    }
+    let atts = m.get(String("attachments")) ?? Json.Null
+    var j: usize = 0
+    while j < atts.len() {
+        let a = atts.at(j) ?? Json.Null
+        j += 1
+        n += i64.wrap(str_at(a, String("/extracted_content")).len())
+    }
+    return n
+}
+
+fn read_export(path: String) -> String? {
+    if path.ends_with(".zip") {
+        let out = match Command.new(String("unzip")).args(["-p", path.copy(), "conversations.json"]).output() {
+            ok(o) => o,
+            err(_) => return none,
+        }
+        return String.from_utf8(out.stdout.copy())
+    }
+    return match read_text(path.copy()) {
+        ok(t) => t,
+        err(_) => none,
+    }
+}
+
+pub fn extract_claudeai(db: Database, src: String, label: String, machine: String, path: String, words: List<String>) ! Error {
+    if not exists(path.copy()) {
+        try mark_source(db, src.copy(), label.copy(), String("missing"), "{path} not found")
+        return
+    }
+    let text = read_export(path.copy()) ?? String()
+    let convs = try parse(text)
+    try clear_source(db, ["req", "thread"], src.copy())
+    try db.begin()
+    let st = try req_insert(db)
+    let th_ins = try db.prepare(String("INSERT INTO thread VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"))
+    var n: i64 = 0
+    var first: i64 = 0
+    var last: i64 = 0
+    var i: usize = 0
+    while i < convs.len() {
+        let c = convs.at(i) ?? Json.Null
+        i += 1
+        let id = str_at(c, String("/uuid"))
+        var title = str_at(c, String("/name"))
+        var project = String("claude.ai")
+        if is_work(title.copy(), words.copy()) {
+            project = String("Work")
+            title = String()
+        }
+        var model = str_at(c, String("/model"))
+        if model.is_empty() {
+            model = String("claude.ai")
+        }
+        let msgs = c.get(String("chat_messages")) ?? Json.Null
+        var context: i64 = 0
+        var replies: i64 = 0
+        var humans: i64 = 0
+        var j: usize = 0
+        while j < msgs.len() {
+            let m = msgs.at(j) ?? Json.Null
+            j += 1
+            let chars = message_chars(m)
+            let sender = str_at(m, String("/sender"))
+            if sender == "assistant" {
+                let ts = iso_ms(str_at(m, String("/created_at")))
+                if ts > 0 {
+                    var r = new_req(src.copy(), machine.copy())
+                    r.ts = ts
+                    r.model = model.copy()
+                    r.input = context / 4
+                    r.output = chars / 4
+                    r.app = String("claude.ai")
+                    r.project = project.copy()
+                    r.session = id.copy()
+                    try put_req(st, r)
+                    n += 1
+                    if first == 0 or ts < first {
+                        first = ts
+                    }
+                    if ts > last {
+                        last = ts
+                    }
+                }
+                replies += 1
+            } else {
+                humans += 1
+            }
+            context += chars
+        }
+        let created = iso_ms(str_at(c, String("/created_at")))
+        let updated = iso_ms(str_at(c, String("/updated_at")))
+        try th_ins.bind_all([Value.Text(src.copy()), Value.Text(machine.copy()), Value.Text(id), Value.Text(project), Value.Text(title), Value.Int(created), Value.Int(updated), Value.Text(String("claude.ai")), Value.Text(model), Value.Text(String()), Value.Int(replies), Value.Int(replies), Value.Int(0), Value.Int(0), Value.Int(humans), Value.Int(replies + humans), Value.Int(replies + humans), Value.Int(0), Value.Int(0), Value.Int(0), Value.Int(0), Value.Int(0), Value.Text(String()), Value.Text(String()), Value.Text(String()), Value.Int(0), Value.Int(0), Value.Int(0), Value.Int(0), Value.Int(0), Value.Text(String())])
+        _ = try th_ins.run()
+    }
+    st.finish()
+    th_ins.finish()
+    try db.commit()
+    try set_source(db, src.copy(), label.copy(), n, first, last, String("ok"), "{convs.len()} chats; tokens estimated from text", now_ms())
+}

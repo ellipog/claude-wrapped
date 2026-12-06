@@ -1,0 +1,189 @@
+// Screenshots of the save row and the save sheet, and one example of each kind of saved file,
+// all from the sample data. Talks to headless Chromium over the DevTools protocol, because the
+// files are made in the page and have to be carried out of it.
+//
+//   calx serve . --port 8787          from the repo root, in another terminal
+//   calx tools/screens/saves.calx     from the repo root; writes docs/screenshots/
+//   calx tools/screens/saves.calx http://127.0.0.1:8788
+import std.env.{args}
+import std.http.{fetch}
+import std.http.websocket.{Message, WebSocket, connect}
+import std.json
+import std.json.{Json}
+import std.process.{Command, Stdio}
+import std.thread
+import std.fs.{write, make_dir_all, temp_dir, remove_dir_all}
+import std.bytes.{from_base64}
+
+// Waits until the app has loaded.
+const READY: str = #"(async () => { for (let i = 0; i < 300 && document.documentElement.dataset.ready !== '1'; i++) await new Promise((r) => setTimeout(r, 50)); return document.documentElement.dataset.ready || ''; })()"#
+
+// Opens the sheet, waits for its small pictures, then picks three cards as one video.
+const SHEET: str = #"
+(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  document.querySelector('.save [data-act=more]').click();
+  const thumbs = () => document.querySelectorAll('.sheet .thumb').length, drawn = () => document.querySelectorAll('.sheet .thumb canvas').length;
+  for (let i = 0; i < 300 && (!thumbs() || drawn() < thumbs()); i++) await sleep(100);
+  for (const sel of ['[data-card=intro]', '[data-card=streak]', '[data-card=share]', '[data-card=tokens]', '[data-kind=video]', '[data-as=one]', '[data-size=small]']) { document.querySelector('.sheet ' + sel)?.click(); await sleep(150); }
+  await sleep(1200);
+  return 'ok';
+})()
+"#
+
+// Makes the example files and hands them back as { name: base64 }.
+const FILES: str = #"
+(async () => {
+  const ex = await import(new URL('js/export.js', location.href).href);
+  const story = window.wrapped.story;
+  const env = { data: story.data, flags: story.flags, used: story.used, sample: story.sample, cards: story.cards, lines: {}, guesses: {} };
+  const card = (id) => story.cards.find((c) => c.id === id);
+  const b64 = async (blob) => { const b = new Uint8Array(await blob.arrayBuffer()); let s = ''; for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode.apply(null, b.subarray(i, i + 32768)); return btoa(s); };
+  const out = {};
+  const one = async (name, what) => { const [f] = await ex.exportSet(env, what, {}); out[name + f.name.slice(f.name.lastIndexOf('.'))] = await b64(f); };
+  await one('export-night', { cards: [card('night')], kind: 'png' });
+  await one('export-night', { cards: [card('night')], kind: 'gif' });
+  await one('export-story', { cards: [card('intro'), card('streak'), card('share')], kind: 'video', combined: true, sound: true, small: true });
+  // The four GIFs at the top of the README.
+  env.guesses = { model: 'Opus 5.5' };
+  for (const id of ['tokens', 'week', 'model', 'night']) await one('readme-' + id, { cards: [card(id)], kind: 'gif' });
+  return JSON.stringify(out);
+})()
+"#
+
+// Sends one DevTools command and returns its reply.
+fn call(ws: WebSocket, id: i64, method: str, params: String) -> Json ! Error {
+    var ask = String(#"{"id":"#)
+    ask.push_str("{id}")
+    ask.push_str(#","method":""#)
+    ask.push_str(method)
+    ask.push_str(#"","params":"#)
+    ask.push_str(params)
+    ask.push_str("\}")
+    try ws.send_text(ask)
+    while let Message.Text(t) = try ws.receive(600000) {
+        let reply = try json.parse(t)
+        if (reply.get("id") ?? Json.Null).as_i64() == some(id) {
+            return reply
+        }
+    }
+    return Json.Null
+}
+
+// One browser tab, driven in order.
+struct Tab {
+    ws: WebSocket
+    id: i64
+}
+
+impl Tab {
+    fn send(mut self, method: str, params: String) -> Json ! Error {
+        self.id += 1
+        return try call(self.ws, self.id, method, params)
+    }
+
+    // The value of an expression that gives a promise of a string.
+    fn eval(mut self, js: str) -> String ! Error {
+        var p = String(#"{"awaitPromise":true,"returnByValue":true,"expression":"#)
+        p.push_str("{Json.Str(String(js))}")
+        p.push_str("\}")
+        let reply = try self.send("Runtime.evaluate", p)
+        return (reply.pointer("/result/result/value") ?? Json.Null).as_str() ?? String()
+    }
+
+    // Opens `url` in a viewport of w x h CSS px at `scale` device pixels each.
+    fn open(mut self, url: String, w: u32, h: u32, scale: u32, phone: bool) ! Error {
+        var mobile = String("false")
+        if phone {
+            mobile = String("true")
+        }
+        _ = try self.send("Emulation.setDeviceMetricsOverride", "\{\"width\":{w},\"height\":{h},\"deviceScaleFactor\":{scale},\"mobile\":{mobile}\}")
+        _ = try self.send("Page.navigate", String(#"{"url":"about:blank"}"#))
+        var nav = String(#"{"url":"#)
+        nav.push_str("{Json.Str(url.copy())}")
+        nav.push_str("\}")
+        _ = try self.send("Page.navigate", nav)
+        if (try self.eval(READY)) != "1" {
+            fail "the page didn't load: {url}"
+        }
+    }
+
+    fn shot(mut self, out: String) ! Error {
+        let r = try self.send("Page.captureScreenshot", String(#"{"format":"png"}"#))
+        let data = (r.pointer("/result/data") ?? Json.Null).as_str() ?? String()
+        try write(out.copy(), from_base64(data) ?? List<u8>())
+        println("  {out}")
+    }
+}
+
+fn main() ! Error {
+    let a = args()
+    var base = String("http://127.0.0.1:8787")
+    if a.len() > 0 {
+        base = a[0].copy()
+    }
+    let dir = String("docs/screenshots")
+    try make_dir_all(dir.copy())
+    let profile = try temp_dir()
+    let port = 9335
+    let browser = try Command.new(String("chromium")).args([
+        String("--headless"), String("--no-sandbox"), String("--hide-scrollbars"), String("--enable-unsafe-swiftshader"),
+        String("--window-size=1300,1000"), "--user-data-dir={profile}", "--remote-debugging-port={port}", String("about:blank"),
+    ]).stdout(Stdio.Null).stderr(Stdio.Null).spawn()
+
+    var socket = String()
+    for _ in 0..100 {
+        unsafe { thread.sleep(200000000) }
+        match fetch("http://127.0.0.1:{port}/json/list", timeout_ms: 2000) {
+            ok(resp) => {
+                let tabs = match json.parse(String.from_utf8(resp.body) ?? String()) {
+                    ok(v) => v,
+                    err(_) => Json.Null,
+                }
+                for i in 0..tabs.len() {
+                    let tab = tabs.at(i) ?? Json.Null
+                    if ((tab.get("type") ?? Json.Null).as_str() ?? String()) == "page" {
+                        socket = (tab.get("webSocketDebuggerUrl") ?? Json.Null).as_str() ?? String()
+                    }
+                }
+            },
+            err(_) => {},
+        }
+        if not socket.is_empty() {
+            break
+        }
+    }
+    if socket.is_empty() {
+        browser.kill()
+        fail "chromium didn't start"
+    }
+    var tab = Tab { ws: try connect(socket.copy(), limit: 536870912), id: 0 }
+    _ = try tab.send("Page.enable", String(#"{}"#))
+
+    println("the save row")
+    try tab.open("{base}/web/?sample&still#card=tokens", 1440, 900, 1, false)
+    try tab.shot("{dir}/save-row-desktop.png")
+    try tab.open("{base}/web/?sample&still#card=tokens", 390, 844, 2, true)
+    try tab.shot("{dir}/save-row-phone.png")
+
+    println("the save sheet")
+    try tab.open("{base}/web/?sample&still#card=tokens", 1440, 900, 1, false)
+    _ = try tab.eval(SHEET)
+    try tab.shot("{dir}/save-sheet-desktop.png")
+    try tab.open("{base}/web/?sample&still#card=tokens", 390, 844, 2, true)
+    _ = try tab.eval(SHEET)
+    try tab.shot("{dir}/save-sheet-phone.png")
+
+    println("saved files")
+    try tab.open("{base}/web/?sample&seed=5#card=tokens", 1440, 900, 1, false)
+    let files = try json.parse(try tab.eval(FILES))
+    for name in files.keys() {
+        let bytes = from_base64((files.get(name.copy()) ?? Json.Null).as_str() ?? String()) ?? List<u8>()
+        try write("{dir}/{name}", bytes.copy())
+        println("  {dir}/{name}  {bytes.len() / 1000} KB")
+    }
+
+    tab.ws.close()
+    browser.kill()
+    try remove_dir_all(profile)
+}

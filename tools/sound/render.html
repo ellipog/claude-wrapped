@@ -1,0 +1,330 @@
+<!doctype html>
+<!-- Renders the story's sounds without a speaker, for tools/sound/render.calx. Every sound goes
+     through the same engine the story uses, on an OfflineAudioContext, and comes back as 16-bit
+     mono PCM. It also plays the sample story in the frame below and records when each sound was
+     asked for, so the whole arc can be rendered at its real timings. -->
+<meta charset="utf-8">
+<title>sound render</title>
+<style>html, body { margin: 0; background: #000; color: #ccc; font: 12px monospace; } iframe { border: 0; display: block; }</style>
+<iframe id="f" width="390" height="844"></iframe>
+<script type="module">
+import { Bank, RATE } from '/web/js/audio/bank.js';
+import { Engine } from '/web/js/audio/engine.js';
+import { SCORES } from '/web/js/audio/scores.js';
+import { INSTRUMENTS } from '/web/js/audio/voices.js';
+import { measure, lastAbove, toDb } from '/web/js/audio/dsp.js';
+import { RAMPS, KEYS } from '/web/js/audio/tuning.js';
+import { BED_RATE, BED_SECONDS } from '/web/js/audio/beds.js';
+import { CARDS } from '/web/js/audio/demo.js';
+
+const bank = new Bank();
+const sleep = (t) => new Promise((r) => setTimeout(r, t));
+let held = null, events = [];
+
+// Runs `script(engine)` on an offline context and returns the stereo result.
+async function offline(seconds, script, { bed = false, reduced = false, seed = 7 } = {}) {
+  const ctx = new OfflineAudioContext(2, Math.ceil(seconds * RATE), RATE);
+  const e = new Engine(ctx, bank, { seed, bed, reduced });
+  script(e);
+  const buf = await ctx.startRendering();
+  return [buf.getChannelData(0), buf.getChannelData(1)];
+}
+
+// Events as [seconds, name, arg], played in time order, as the story would send them.
+function run(e, list) { for (const [t, name, arg] of [...list].sort((a, b) => a[0] - b[0])) e.play(name, arg, t); }
+
+const T0 = 0.05;
+const at = (list) => list.map(([t, ...rest]) => [T0 + t, ...rest]);
+const one = (name, ramp = 'slick', card = '', arg, opts = {}) => ({ file: opts.file || name, ramp, card, list: [[0, name, arg]], ...opts });
+
+// What gets rendered: each sound alone, then whole cards with their events at the card's timings
+// (the milliseconds are the ones in web/js/cards.js), with `beats` saying when a hit must land.
+const JOBS = [
+  one('intro', 'slick', 'intro', undefined, { beats: [0, 330, 680, 1030] }),
+  one('on'), one('off'),
+  one('next', 'aurora', '', 0.7, { beats: [0] }), one('back', 'aurora', '', 0.2), one('flip', 'bloom'),
+  one('cut', 'aurora', '', undefined, { reduced: true }),
+  ...RAMPS.map((r) => ({ file: 'arrive-' + r, ramp: r, card: '', list: [[0, 'arrive']] })),
+  one('rise', 'aurora'), one('sum', 'aurora'), one('sum', 'ice', '', undefined, { file: 'sum-ice' }),
+  one('slam', 'ember'), one('reveal', 'bloom', 'model'), one('reveal', 'ember', 'value', undefined, { file: 'reveal-ember' }),
+  one('right', 'bloom', 'model'), one('wrong', 'bloom', 'model'),
+  one('step', 'aurora', 'projects'), one('plate', 'slick', 'records'), one('node', 'ice', 'firsts'), one('letter', 'slick', 'type'),
+  one('peak', 'ember'), one('blink', 'ice', 'week', undefined, { beats: [0, 900, 1800] }), one('scan', 'ice', 'week'),
+  one('flicker', 'slick', 'type'), one('axis', 'slick', 'type'),
+  one('type', 'slick', 'type', undefined, { beats: [0] }), one('outro', 'slick', 'share', undefined, { beats: [0, 300, 600, 900, 1300] }), one('door', 'slick', 'door'),
+  one('pause', 'aurora'), one('resume', 'aurora'), one('hold', 'aurora'), one('release', 'aurora'),
+  one('swatch', 'slick', 'share'), one('save', 'slick', 'share'),
+  one('revealSoft', 'bloom', 'model', undefined, { reduced: true }), one('typeSoft', 'slick', 'type', undefined, { reduced: true }),
+
+  ...CARDS.map((c) => ({ file: 'card-' + (c.file || c.id), ramp: c.ramp, card: c.id, list: c.list, beats: c.beats })),
+];
+
+// Where each pitched instrument has settled on its note, in seconds from its start.
+const TUNED = { pix: 0.04, glass: 0.08, tick: 0.004, pad: 0.3, dull: 0.03, sub: 0.25 };
+
+// The frequency of the strongest partial within a semitone of `near`, from a zero-padded FFT.
+function pitch(d, near, from) {
+  const N = 131072, re = new Float64Array(N), im = new Float64Array(N);
+  const a = Math.round(from * RATE), len = Math.min(d.length - a, 24000);
+  for (let i = 0; i < len; i++) re[i] = d[a + i] * (0.5 - 0.5 * Math.cos((2 * Math.PI * i) / len));
+  for (let i = 1, j = 0; i < N; i++) {
+    let bit = N >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { const t = re[i]; re[i] = re[j]; re[j] = t; }
+  }
+  for (let size = 2; size <= N; size <<= 1) {
+    const ang = (-2 * Math.PI) / size, wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < N; i += size) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < size / 2; k++) {
+        const p = i + k, q = p + size / 2, vr = re[q] * cr - im[q] * ci, vi = re[q] * ci + im[q] * cr;
+        re[q] = re[p] - vr; im[q] = im[p] - vi; re[p] += vr; im[p] += vi;
+        const nr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = nr;
+      }
+    }
+  }
+  const mag = (k) => Math.log(re[k] * re[k] + im[k] * im[k] + 1e-30), bin = RATE / N;
+  let best = Math.round(near / bin);
+  for (let k = Math.floor((near / 1.06) / bin); k <= Math.ceil((near * 1.06) / bin); k++) if (mag(k) > mag(best)) best = k;
+  const l = mag(best - 1), c = mag(best), r = mag(best + 1);
+  return (best + (0.5 * (l - r)) / (l - 2 * c + r)) * bin;
+}
+
+function mono(chans) {
+  const n = chans[0].length, d = new Float32Array(n);
+  for (const c of chans) for (let i = 0; i < n; i++) d[i] += c[i] / chans.length;
+  return d;
+}
+
+// Windowed-sinc resampling, for the files that are saved below 48 kHz.
+function resample(d, from, to) {
+  if (from === to) return d;
+  const ratio = from / to, n = Math.floor(d.length / ratio), out = new Float32Array(n), half = 24, cut = Math.min(1, to / from) * 0.92;
+  for (let j = 0; j < n; j++) {
+    const x = j * ratio, i0 = Math.floor(x);
+    let acc = 0;
+    for (let k = i0 - half + 1; k <= i0 + half; k++) {
+      if (k < 0 || k >= d.length) continue;
+      const u = x - k, w = 0.5 + 0.5 * Math.cos((Math.PI * u) / half);
+      acc += d[k] * w * (u === 0 ? cut : Math.sin(Math.PI * cut * u) / (Math.PI * u));
+    }
+    out[j] = acc;
+  }
+  return out;
+}
+
+function keep(file, chans, sr, extra = {}) {
+  const m = measure(chans, sr), d = mono(chans), pcm = new Int16Array(d.length);
+  let clipped = 0;
+  for (let i = 0; i < d.length; i++) { const v = Math.round(d[i] * 32767); if (v > 32767 || v < -32768) clipped++; pcm[i] = Math.max(-32768, Math.min(32767, v)); }
+  held = new Uint8Array(pcm.buffer);
+  return JSON.stringify({ file, sr, frames: d.length, bytes: held.length, peak: m.peak, rms: m.rms, lmax: m.lmax, lint: m.lint, dc: m.dc, clipped, ...extra });
+}
+
+window.cw = {
+  ready: true,
+
+  async bake() {
+    const t = performance.now();
+    await bank.all('slick');
+    const rows = [];
+    for (const [name, list] of bank.notes) {
+      let lo = Infinity, hi = -Infinity, peak = -Infinity, secs = 0, head = 0, tail = 0, cents = 0;
+      for (const s of list) {
+        const d = s.buffer.getChannelData(0), m = measure([d], RATE);
+        lo = Math.min(lo, m.lmax); hi = Math.max(hi, m.lmax); peak = Math.max(peak, m.peak); secs += s.buffer.duration;
+        // The first and the last sample of each note: either one away from zero is a click.
+        head = Math.max(head, Math.abs(d[0])); tail = Math.max(tail, Math.abs(d[d.length - 1]));
+        if (TUNED[name]) { const c = 1200 * Math.log2(pitch(d, s.base, TUNED[name]) / s.base); if (Math.abs(c) > Math.abs(cents)) cents = c; }
+      }
+      rows.push({ name, notes: list.length, seconds: secs, lmaxLo: lo, lmaxHi: hi, peak, head: toDb(head), tail: toDb(tail), cents, tuned: !!TUNED[name], target: INSTRUMENTS[name].level });
+    }
+    let bytes = 0;
+    for (const list of bank.notes.values()) for (const s of list) bytes += s.buffer.length * 4;
+    for (const b of bank.beds.values()) bytes += b.length * 8;
+    return JSON.stringify({ ms: performance.now() - t, bytes, rows });
+  },
+
+  jobs() { return JSON.stringify(JOBS.map((j) => j.file)); },
+
+  // Renders job i and holds its PCM for chunk().
+  async job(i) {
+    const j = JOBS[i], last = Math.max(...j.list.map((e) => e[0]));
+    const chans = await offline(T0 + last + 5.5, (e) => { e.enter(j.ramp, j.card); run(e, at(j.list)); }, { reduced: !!j.reduced });
+    const end = Math.min(chans[0].length, lastAbove(chans, 10 ** (-66 / 20)) + Math.round(0.02 * RATE));
+    const sr = j.list.length > 1 ? 32000 : RATE;
+    const cut = chans.map((c) => resample(c.subarray(0, end), RATE, sr));
+    return keep(j.file, cut, sr, { beats: (j.beats || []).map((b) => b + T0 * 1000), events: j.list.length });
+  },
+
+  // One loop of a scene bed, as baked, and how well its end meets its start.
+  bed(ramp) {
+    const b = bank.beds.get(ramp), chans = [b.getChannelData(0), b.getChannelData(1)], d = mono(chans), n = d.length;
+    let big = 0;
+    for (let i = 1; i < n; i++) big = Math.max(big, Math.abs(d[i] - d[i - 1]));
+    return keep('bed-' + ramp, chans, BED_RATE, { seam: Math.abs(d[0] - d[n - 1]), step: big, key: KEYS[ramp].name, loop: BED_SECONDS });
+  },
+
+  // A bed as it sits in the mix: the bed alone through the engine, then with hits over it.
+  async mix(ramp) {
+    const chans = await offline(9, (e) => { e.enter(ramp, ''); e.bedTo(ramp, 0); run(e, [[4, 'sum'], [6, 'slam']]); }, { bed: true });
+    const m = measure(chans.map((c) => c.subarray(2 * RATE, 3.9 * RATE)), RATE), hit = measure(chans.map((c) => c.subarray(4 * RATE, 4.6 * RATE)), RATE);
+    return JSON.stringify({ ramp, bed: m.lint, hit: hit.lmax });
+  },
+
+  chunk(i, size) {
+    let s = '';
+    const part = held.subarray(i * size, Math.min(held.length, (i + 1) * size));
+    for (let k = 0; k < part.length; k += 8192) s += String.fromCharCode.apply(null, part.subarray(k, k + 8192));
+    return btoa(s);
+  },
+
+  // Plays the sample story in the frame as a viewer would, and records every sound event.
+  async trace() {
+    const f = document.getElementById('f');
+    f.src = '/web/?sample&sound=off';
+    for (let i = 0; i < 400; i++) { await sleep(50); if (f.contentDocument?.documentElement.dataset.ready === '1') break; }
+    const doc = f.contentDocument, win = f.contentWindow;
+    window.cwTrace = (e) => events.push({ ...e, ms: performance.now() });
+    const hook = doc.createElement('script');
+    hook.type = 'module';
+    hook.textContent = "import { sound } from '/web/js/sound.js'; sound.trace = (e) => parent.cwTrace(e); document.documentElement.dataset.hooked = '1';";
+    doc.head.append(hook);
+    for (let i = 0; i < 100; i++) { await sleep(30); if (doc.documentElement.dataset.hooked) break; }
+    const key = (k) => win.dispatchEvent(new win.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+    const total = doc.querySelectorAll('.progress i').length;
+    const quiet = async (gap, least) => { const t = performance.now(); for (;;) { await sleep(40); const now = performance.now(), last = events.length ? events[events.length - 1].ms : 0; if (now - t >= least && now - last >= gap) return; } };
+    // The story's clock only keeps real time above 10 frames a second, so count them.
+    let frames = 0, slowest = { fps: Infinity, card: '' };
+    const frame = () => { frames++; win.requestAnimationFrame(frame); };
+    win.requestAnimationFrame(frame);
+    events = [];
+    key('Home');
+    await sleep(700);
+    for (let i = 0; i < total; i++) {
+      const id = (doc.querySelector('.card').className.match(/card--([a-z]+)/) || [])[1], began = performance.now(), from = frames;
+      if (id === 'model' && doc.querySelector('.chip')) {
+        await sleep(1700);
+        const answer = doc.querySelector('.phase-b .hero__n').textContent;
+        [...doc.querySelectorAll('.chip')].find((c) => c.textContent === answer).click();
+      }
+      // The type card goes quiet for a second and a half twice before it is done, and the value
+      // card waits two seconds after its count before it flips.
+      await quiet(id === 'share' ? 3600 : id === 'door' || id === 'type' ? 2600 : 1500, id === 'type' ? 7200 : id === 'value' ? 6600 : id === 'intro' ? 3000 : 2200);
+      const fps = ((frames - from) * 1000) / (performance.now() - began);
+      if (fps < slowest.fps) slowest = { fps: Math.round(fps), card: id };
+      if (i < total - 1) { key('ArrowRight'); await sleep(520); }
+    }
+    window.cwTrace = () => {};
+    const t0 = events.find((e) => e.kind === 'scene' && e.card === 'intro').ms - 420;
+    events = events.filter((e) => e.ms >= t0).map((e) => ({ ...e, t: (e.ms - t0) / 1000 }));
+    const names = {};
+    for (const e of events) if (e.kind === 'play') names[e.name] = (names[e.name] || 0) + 1;
+    return JSON.stringify({ cards: total, events: events.length, seconds: events[events.length - 1].t, names, slowest: `${slowest.card} at ${slowest.fps} fps` });
+  },
+
+  // The traced story through the engine, bed and all.
+  async arc() {
+    const last = events[events.length - 1].t, secs = last + 9;
+    let played = 0;
+    const chans = await offline(secs, (e) => {
+      for (const ev of events) {
+        if (ev.kind === 'scene') e.scene(ev.ramp, ev.card, ev.t);
+        else if (ev.kind === 'pause') e.hold(ev.on, ev.t);
+        else if (ev.kind === 'play' && e.play(ev.name, ev.arg, ev.t)) played++;
+      }
+      // The viewer leaves: the bed sinks, as it does when the dashboard opens.
+      e.scene('', '', last + 3.5);
+    }, { bed: true, seed: 11 });
+    const end = Math.min(chans[0].length, lastAbove(chans, 10 ** (-60 / 20)) + RATE / 10), sr = 32000;
+    // The hits that mark a visual beat, to check that each lands where the story asked for it.
+    const hits = ['intro', 'sum', 'slam', 'reveal', 'plate', 'peak'];
+    const beats = events.filter((e) => e.kind === 'play' && hits.includes(e.name)).map((e) => e.t * 1000);
+    return keep('arc', chans.map((c) => resample(c.subarray(0, end), RATE, sr)), sr, { played, events: events.length, beats });
+  },
+
+  events() { return JSON.stringify(events); },
+
+  // Presses every button of the sound lab and reports what broke.
+  async lab() {
+    const f = document.getElementById('f'), problems = [];
+    f.src = 'about:blank';
+    await sleep(60);
+    f.src = '/web/sound-lab.html';
+    for (let i = 0; i < 400; i++) { await sleep(5); try { if (f.contentWindow.location.pathname.endsWith('sound-lab.html')) break; } catch { /* not there yet */ } }
+    const win = f.contentWindow;
+    win.addEventListener('error', (e) => problems.push(String(e.message)));
+    win.addEventListener('unhandledrejection', (e) => problems.push('rejected: ' + String(e.reason)));
+    for (let i = 0; i < 600; i++) { await sleep(50); if (f.contentDocument?.documentElement.dataset.ready === '1') break; }
+    const doc = f.contentDocument, buttons = [...doc.querySelectorAll('button')];
+    let loud = 0, silent = [];
+    for (const b of buttons) {
+      if (b.disabled) { problems.push('disabled: ' + b.textContent); continue; }
+      b.click();
+      await sleep(b.closest('#cards') ? 700 : 260);
+      // A switch is put back, or everything after it would be heard through it.
+      if (b.closest('.opts')) { b.click(); await sleep(450); }
+      const db = parseFloat(doc.getElementById('peak').textContent);
+      if (Number.isFinite(db)) loud = Math.max(loud, db + 200); else if (b.closest('#sounds, #cards, #instruments')) silent.push(b.textContent);
+    }
+    return JSON.stringify({ buttons: buttons.length, peak: loud - 200, silent, state: doc.getElementById('state').textContent, problems });
+  },
+
+  // The real thing, live: opens the sample story with ?sound=on, taps it, and listens to what
+  // reaches the speaker through an analyser, phase by phase. Reports the loudest sample of each
+  // phase in dB, the context's state and anything the page threw or warned about.
+  async live() {
+    const f = document.getElementById('f'), problems = [], heard = {};
+    f.src = 'about:blank';
+    await sleep(60);
+    f.src = '/web/?sample&sound=on';
+    for (let i = 0; i < 400; i++) { await sleep(5); try { if (f.contentWindow.location.pathname.startsWith('/web/')) break; } catch { /* not there yet */ } }
+    const win = f.contentWindow;
+    win.addEventListener('error', (e) => problems.push(String(e.message)));
+    win.addEventListener('unhandledrejection', (e) => problems.push('rejected: ' + String(e.reason)));
+    const warn = win.console.warn;
+    win.console.warn = (...a) => { problems.push('warn: ' + a.map(String).join(' ')); warn.apply(win.console, a); };
+    const AC = win.AudioContext, join = win.AudioNode.prototype.connect;
+    let ctx = null, ear = null, made = 0;
+    win.AudioContext = function (...a) { ctx = new AC(...a); ear = ctx.createAnalyser(); ear.fftSize = 2048; made++; return ctx; };
+    win.AudioNode.prototype.connect = function (to, ...rest) { if (ctx && to === ctx.destination) join.call(this, ear); return join.call(this, to, ...rest); };
+    for (let i = 0; i < 400; i++) { await sleep(50); if (f.contentDocument?.documentElement.dataset.ready === '1') break; }
+    const doc = f.contentDocument, buf = new Float32Array(2048);
+    let phase = 'before the first tap';
+    const listen = setInterval(() => {
+      if (!ear) return;
+      ear.getFloatTimeDomainData(buf);
+      let p = 0;
+      for (const v of buf) p = Math.max(p, Math.abs(v));
+      heard[phase] = Math.max(heard[phase] || 0, p);
+    }, 15);
+    const key = (k) => win.dispatchEvent(new win.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+    const tap = async (x, y) => {
+      const el = doc.elementFromPoint(x, y), at = { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 7, pointerType: 'touch', button: 0, isPrimary: true };
+      el.dispatchEvent(new win.PointerEvent('pointerdown', at)); await sleep(40); el.dispatchEvent(new win.PointerEvent('pointerup', at));
+    };
+    const pressed = () => doc.querySelector('[data-act="sound"]').getAttribute('aria-pressed');
+    const steps = [];
+    const note = (what) => steps.push(`${what}: button ${pressed()}, context ${ctx ? ctx.state : 'none'}`);
+    await sleep(600);
+    note('loaded with ?sound=on');
+    phase = 'card 2 after the first tap'; await tap(300, 500); await sleep(3600); note('after the first tap');
+    phase = 'card 3'; key('ArrowRight'); await sleep(3200);
+    phase = 'card 4 and a guess'; key('ArrowRight'); await sleep(1500); doc.querySelector('.chip')?.click(); await sleep(2600);
+    phase = 'paused'; key(' '); await sleep(1500); note('paused');
+    phase = 'resumed'; key(' '); await sleep(900);
+    phase = 'ten fast taps';
+    for (let i = 0; i < 10; i++) { key('ArrowRight'); await sleep(140); }
+    await sleep(1500);
+    const voices = { fast: 0 };
+    phase = 'sound off'; key('m'); await sleep(350); phase = 'one second after sound off'; await sleep(1200); note('sound off');
+    phase = 'sound on again'; key('m'); await sleep(1800); note('sound on again');
+    phase = 'the dashboard'; win.location.hash = '#/dashboard'; await sleep(600); phase = 'one second into the dashboard'; await sleep(2400);
+    clearInterval(listen);
+    const out = {};
+    for (const [k, v] of Object.entries(heard)) out[k] = Math.round(toDb(v) * 10) / 10;
+    return JSON.stringify({ contexts: made, rate: ctx?.sampleRate, latency: ctx ? Math.round(((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000) : 0, steps, heard: out, problems, voices });
+  },
+};
+</script>

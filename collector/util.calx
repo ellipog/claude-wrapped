@@ -1,0 +1,351 @@
+// Small helpers every source uses: JSON getters, time, project names from paths.
+import std.json.{Json, parse}
+import std.time.{Timestamp, TimeZone, DateTime}
+import std.hash.{sha256}
+import std.bytes.{hex}
+
+pub fn jstr(s: String) -> String {
+    return "{Json.Str(s.copy())}"
+}
+
+pub fn str_at(j: Json, path: String) -> String {
+    if let v = j.pointer(path) {
+        if let s = v.as_str() {
+            return s
+        }
+    }
+    return String()
+}
+
+pub fn int_at(j: Json, path: String) -> i64 {
+    if let v = j.pointer(path) {
+        if let n = v.as_i64() {
+            return n
+        }
+        if let x = v.as_f64() {
+            return i64.saturate(x)
+        }
+        if let s = v.as_str() {
+            return i64.parse(s) ?? 0
+        }
+    }
+    return 0
+}
+
+pub fn f64_at(j: Json, path: String) -> f64 {
+    if let v = j.pointer(path) {
+        if let x = v.as_f64() {
+            return x
+        }
+        if let s = v.as_str() {
+            return f64.parse(s) ?? 0.0
+        }
+    }
+    return 0.0
+}
+
+// Unix ms of an ISO 8601 time with an offset or Z, or 0.
+pub fn iso_ms(text: String) -> i64 {
+    if text.is_empty() {
+        return 0
+    }
+    if let t = Timestamp.parse_iso(text) {
+        return t.unix_ms
+    }
+    return 0
+}
+
+pub fn zone(name: String) -> TimeZone {
+    return TimeZone.named(name) ?? TimeZone.utc()
+}
+
+pub fn local(z: TimeZone, ms: i64) -> DateTime {
+    return z.date_time(Timestamp { unix_ms: ms })
+}
+
+pub fn day_key(z: TimeZone, ms: i64) -> String {
+    return local(z, ms).format("%Y-%m-%d")
+}
+
+pub fn iso_local(z: TimeZone, ms: i64) -> String {
+    if ms <= 0 {
+        return String()
+    }
+    let t = Timestamp { unix_ms: ms }
+    return t.iso(z.offset(t))
+}
+
+pub fn now_ms() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+pub fn f(n: i64) -> f64 {
+    return f64.nearest(n)
+}
+
+pub fn round2(x: f64) -> f64 {
+    return f64.nearest(i64.saturate(x * 100.0)) / 100.0
+}
+
+pub fn pct(n: i64, total: i64) -> f64 {
+    if total <= 0 {
+        return 0.0
+    }
+    return round2(f(n) * 100.0 / f(total))
+}
+
+// An account as a label that names no one: "work" for an account matching a work word, or a
+// short hash of the address.
+pub fn account_label(email: String, work: List<String>) -> String {
+    if email.is_empty() {
+        return String()
+    }
+    if is_work(email.copy(), work) {
+        return String("work")
+    }
+    return "acct-{hex(sha256(email.to_bytes()))[..6]}"
+}
+
+// Whether a path, a project, an address or a title is work, by the config's work words.
+pub fn is_work(s: String, work: List<String>) -> bool {
+    if work.is_empty() {
+        return false
+    }
+    let low = s.to_lower_root()
+    for w in work {
+        if low.contains(w.copy()) {
+            return true
+        }
+    }
+    return false
+}
+
+fn after(s: String, marker: String) -> String? {
+    if let i = s.find(marker.copy()) {
+        return some(s[i + marker.len()..].copy())
+    }
+    return none
+}
+
+fn first_part(s: String) -> String {
+    var t = s.replace("\\", "/")
+    while t.starts_with("/") {
+        t = t[1..].copy()
+    }
+    if let (a, _) = t.split_once("/") {
+        return a
+    }
+    return t
+}
+
+// Folders people keep their repos in. The name after the first one found is the project.
+const ROOTS: [str; 16] = [
+    "/documents/github/", "/documents/projects/", "/documents/code/", "/documents/dev/",
+    "/source/repos/", "/repos/", "/projects/", "/code/", "/src/", "/dev/", "/git/", "/github/",
+    "/workspace/", "/workspaces/", "/sites/", "/work/",
+]
+
+// Worktree folders, where the name after the marker is the repo and a branch folder follows.
+const WORKTREES: [str; 4] = ["/.t3/worktrees/", "/.claude/worktrees/", "/.worktrees/", "/worktrees/"]
+
+fn is_home(low: String) -> bool {
+    let parts = low.trim_suffix("/").split("/")
+    let n = parts.len()
+    if n >= 2 and (parts[n - 2] == "home" or parts[n - 2] == "users") {
+        return true
+    }
+    return low == "/root" or low == "~"
+}
+
+// The project a working directory belongs to. Worktrees count as their repo, temporary and
+// scratch folders as "scratch", anything matching a work word as "Work".
+pub fn project_from_cwd(cwd: String, work: List<String>) -> String {
+    if cwd.is_empty() {
+        return String()
+    }
+    if is_work(cwd.copy(), work) {
+        return String("Work")
+    }
+    let p = cwd.replace("\\", "/")
+    let low = p.to_lower_root()
+    for marker in WORKTREES {
+        if let rest = after(low.copy(), String(marker)) {
+            let i = low.len() - rest.len()
+            return first_part(p[i..].copy())
+        }
+    }
+    if low.contains("/scratch") or low.starts_with("/tmp") or low.starts_with("/private/tmp") or low.contains("/appdata/local/temp") or low.contains("/var/folders/") {
+        return String("scratch")
+    }
+    for marker in ROOTS {
+        if let rest = after(low.copy(), String(marker)) {
+            let i = low.len() - rest.len()
+            let name = first_part(p[i..].copy())
+            if not name.is_empty() {
+                return name
+            }
+        }
+    }
+    if is_home(low.copy()) {
+        return String("home")
+    }
+    let parts = p.split("/")
+    if parts.is_empty() {
+        return String()
+    }
+    return parts[parts.len() - 1].copy()
+}
+
+// Claude Code names a session's folder after its working directory with every / \ : . turned
+// into -, so the path can't be read back exactly. Known project names (from real paths and
+// GitHub) are matched longest first.
+pub fn project_from_dirname(dir: String, known: List<String>, work: List<String>) -> String {
+    if is_work(dir.copy(), work) {
+        return String("Work")
+    }
+    let low = dir.to_lower_root()
+    if low.contains("-scratch") or low.starts_with("-tmp") or low.starts_with("-private-tmp") or low.contains("-appdata-local-temp") or low.contains("-var-folders-") {
+        return String("scratch")
+    }
+    var rest = String()
+    for marker in WORKTREES {
+        if rest.is_empty() {
+            let m = marker.replace("/", "-").replace(".", "-")
+            if let i = low.find(m.copy()) {
+                rest = low[i + m.len()..].copy()
+            }
+        }
+    }
+    for marker in ROOTS {
+        if rest.is_empty() {
+            let m = marker.replace("/", "-")
+            if let i = low.find(m.copy()) {
+                rest = low[i + m.len()..].copy()
+            }
+        }
+    }
+    if rest.is_empty() {
+        let parts = low.split("-")
+        let n = parts.len()
+        if n >= 2 and (parts[n - 2] == "home" or parts[n - 2] == "users") {
+            return String("home")
+        }
+        return String("other")
+    }
+    var best = String()
+    for k in known {
+        let kl = k.to_lower_root()
+        if (rest == kl or rest.starts_with("{kl}-")) and k.len() > best.len() {
+            best = k.copy()
+        }
+    }
+    if not best.is_empty() {
+        return best
+    }
+    if let (a, _) = rest.split_once("-") {
+        return a
+    }
+    return rest
+}
+
+pub fn app_label(entrypoint: String) -> String {
+    if entrypoint == "t3-code" {
+        return String("T3 Code")
+    }
+    if entrypoint == "cli" {
+        return String("Claude Code CLI")
+    }
+    if entrypoint == "claude-desktop" or entrypoint == "claude-vscode" {
+        return String("Claude Desktop")
+    }
+    if entrypoint == "sdk-ts" or entrypoint == "sdk-py" or entrypoint == "sdk-cli" {
+        return String("Agent SDK")
+    }
+    if entrypoint.is_empty() {
+        return String("Unknown")
+    }
+    return entrypoint.copy()
+}
+
+pub fn model_label(model: String) -> String {
+    // Other vendors' names (gpt-5.5, gemini-3-pro, grok-5) read fine as they are.
+    if not model.starts_with("claude-") {
+        return model.copy()
+    }
+    var m = model.trim_prefix("claude-").copy()
+    // claude-opus-5-5 -> Opus 5.5, claude-sonnet-4-5-20250929 -> Sonnet 4.5
+    let parts = m.split("-")
+    if parts.len() >= 2 {
+        let fam = parts[0].copy()
+        var cap = String()
+        var first = true
+        for r in fam.runes() {
+            if first {
+                cap.push_str("{r}".to_upper_root())
+                first = false
+            } else {
+                cap.push(r)
+            }
+        }
+        var ver = List<String>()
+        for p in parts[1..] {
+            if p.len() <= 2 and (i64.parse(p.copy()) != none) {
+                ver.push(p.copy())
+            }
+        }
+        m = "{cap} {ver.join(".")}"
+    }
+    return m.trim().copy()
+}
+
+pub fn model_family(model: String) -> String {
+    for fam in ["opus", "sonnet", "haiku", "fable"] {
+        if model.contains(fam) {
+            return String(fam)
+        }
+    }
+    let low = model.to_lower_root()
+    if low.starts_with("gpt") or low.starts_with("o1") or low.starts_with("o3") or low.starts_with("o4") or low.contains("codex") {
+        return String("openai")
+    }
+    for fam in ["gemini", "grok", "llama", "mistral", "deepseek", "qwen", "kimi", "glm"] {
+        if low.contains(fam) {
+            return String(fam)
+        }
+    }
+    return String("other")
+}
+
+// The matching key a proxy event and a log record share for the same request.
+pub fn match_key(model: String, output: i64, cread: i64, cwrite: i64) -> String {
+    return "{model}|{output}|{cread}|{cwrite}"
+}
+
+pub fn percentile(sorted: List<i64>, p: f64) -> i64 {
+    if sorted.is_empty() {
+        return 0
+    }
+    let idx = i64.saturate(p * f(i64.wrap(sorted.len() - 1)))
+    return sorted[usize.wrap(idx)]
+}
+
+pub fn parse_or_null(s: String) -> Json {
+    return match parse(s) {
+        ok(v) => v,
+        err(_) => Json.Null,
+    }
+}
+
+// 250000 -> "250,000".
+pub fn full_int(n: i64) -> String {
+    let s = "{n}"
+    var out = String()
+    let len = s.len()
+    for i in 0usize..len {
+        if i > 0 and (len - i) % 3 == 0 {
+            out.push_str(",")
+        }
+        out.push_str(s[i..i + 1].copy())
+    }
+    return out
+}

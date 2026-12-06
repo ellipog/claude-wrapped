@@ -1,0 +1,149 @@
+// wrapped.toml: where your data is. `wrapped setup` writes one from what it finds on this machine;
+// wrapped.example.toml shows every option. The file is git-ignored, since it names your machines.
+import std.toml.{toml}
+import std.env.{variable}
+import std.fs.{read_text, exists, list, is_dir}
+
+@toml
+pub struct SourceConf {
+    // claude-code | codex | t3 | claude-ai | requests | cliproxy
+    pub kind: String
+    // A short name for the machine it's on: laptop, desktop, work-mac, vps...
+    pub machine: String = "this"
+    // How the machine is shown. Defaults to the machine's name.
+    pub label: String = ""
+    // The folder (or file, for claude-ai and requests). `~` is your home folder.
+    pub path: String = ""
+    // user@host: copy the path from there over SSH on each refresh, instead of reading it here.
+    pub ssh: String = ""
+    // Everything from this source is work: counted, but shown only as the project "Work".
+    pub work: bool = false
+}
+
+@toml
+pub struct GithubConf {
+    pub enabled: bool = true
+    // Users and organisations whose repos count. Empty: the signed-in user's own repos.
+    pub owners: List<String>?
+}
+
+@toml
+pub struct Config {
+    // An IANA time zone, such as Europe/Oslo or America/New_York.
+    pub tz: String = "UTC"
+    pub year: i64 = 2026
+    // Words that mark a path, project or title as work (an employer's name, a client folder).
+    pub work: List<String>?
+    // What your Claude plans cost a month, for the "value" card. 0 leaves it out.
+    pub plan_usd_per_month: f64 = 0.0
+    // A LiteLLM-style price table (model_prices_and_context_window.json) for models T3's copy
+    // doesn't cover, such as other vendors'. Empty: built-in Claude prices only.
+    pub prices: String = ""
+    pub source: List<SourceConf>?
+    pub github: GithubConf?
+}
+
+pub fn home() -> String {
+    return variable(String("HOME")) ?? variable(String("USERPROFILE")) ?? String(".")
+}
+
+pub fn expand(p: String) -> String {
+    if p == "~" {
+        return home()
+    }
+    if p.starts_with("~/") {
+        return "{home()}/{p[2..]}"
+    }
+    return p.copy()
+}
+
+pub fn load_config(path: String) -> Config ! Error {
+    if not exists(path.copy()) {
+        fail "no {path}: run `wrapped setup` first, or copy wrapped.example.toml"
+    }
+    let text = try read_text(path.copy()) ?? String()
+    return try Config.from_toml_text(text)
+}
+
+pub fn work_words(c: Config) -> List<String> {
+    var out: List<String> = []
+    if let w = c.work {
+        for x in w {
+            if not x.trim().is_empty() {
+                out.push(x.trim().to_lower_root())
+            }
+        }
+    }
+    return out
+}
+
+pub fn sources(c: Config) -> List<SourceConf> {
+    var out: List<SourceConf> = []
+    if let s = c.source {
+        for x in s {
+            var y = x.copy()
+            if y.label.is_empty() {
+                y.label = y.machine.copy()
+            }
+            out.push(y)
+        }
+    }
+    // Exports unpacked with `wrapped import` count too, as their own machines.
+    if is_dir(String("data/import")) {
+        let names = match list(String("data/import")) { ok(l) => l, err(_) => List<String>() }
+        for n in names {
+            let base = "data/import/{n}"
+            if is_dir("{base}/claude-projects") {
+                out.push(SourceConf { kind: "claude-code", machine: n.copy(), label: n.copy(), path: "{base}/claude-projects", ssh: "", work: false })
+            }
+            if is_dir("{base}/t3") {
+                out.push(SourceConf { kind: "t3", machine: n.copy(), label: n.copy(), path: "{base}/t3", ssh: "", work: false })
+            }
+            if exists("{base}/conversations.json") {
+                out.push(SourceConf { kind: "claude-ai", machine: n.copy(), label: n.copy(), path: "{base}/conversations.json", ssh: "", work: false })
+            }
+            if exists("{base}/requests.jsonl") {
+                out.push(SourceConf { kind: "requests", machine: n.copy(), label: n.copy(), path: "{base}/requests.jsonl", ssh: "", work: false })
+            }
+        }
+    }
+    return out
+}
+
+// Where a source is read from: its own path, or the local copy `pull` made of a remote one.
+pub fn local_path(s: SourceConf) -> String {
+    if s.ssh.is_empty() {
+        return expand(s.path.copy())
+    }
+    return "data/raw/{s.machine}/{s.kind}"
+}
+
+// The id a source's rows carry in the store: cc:laptop, t3:vps, claude-ai:me...
+pub fn source_id(s: SourceConf) -> String {
+    if s.kind == "cliproxy" {
+        return String("proxy")    // one proxy, whichever machine it runs on
+    }
+    let short = if s.kind == "claude-code" { String("cc") } else { s.kind.copy() }
+    var id = "{short}:{s.machine}"
+    if s.work {
+        id = "{id}-work"
+    }
+    return id
+}
+
+pub fn github_owners(c: Config) -> List<String> {
+    if let g = c.github {
+        if let o = g.owners {
+            return o.copy()
+        }
+    }
+    return []
+}
+
+pub fn github_enabled(c: Config) -> bool {
+    if let g = c.github {
+        return g.enabled
+    }
+    return true
+}
+

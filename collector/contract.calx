@@ -1,0 +1,463 @@
+// The shape of data/wrapped.json, which the front end reads. docs/data-contract.md describes it.
+import std.json.{json}
+
+@json
+pub struct Source {
+    pub id: String
+    pub label: String
+    pub rows: i64
+    pub from: String
+    pub to: String
+    pub status: String
+    pub note: String
+}
+
+@json
+pub struct MatchSource {
+    pub source: String
+    pub records: i64
+    pub matched: i64
+}
+
+@json
+pub struct Matching {
+    pub proxy_events: i64
+    pub matched: i64
+    pub matched_pct: f64
+    pub by_source: List<MatchSource>
+    pub by_account: List<MatchSource>
+    pub unattributed_requests: i64
+    pub attributed_pct: f64
+}
+
+@json
+pub struct Meta {
+    pub generated_at: String
+    pub year: i64
+    pub tz: String
+    pub from: String
+    pub to: String
+    pub days: i64
+    pub synthetic: bool
+    pub sources: List<Source>
+    pub matching: Matching
+}
+
+@json
+pub struct Totals {
+    pub requests: i64
+    pub input: i64
+    pub output: i64
+    pub reasoning: i64
+    pub cache_read: i64
+    pub cache_write: i64
+    pub tokens: i64
+    pub active_days: i64
+    pub threads: i64
+    pub sessions: i64
+    pub projects: i64
+    pub tool_calls: i64
+    pub failures: i64
+    pub active_hours: f64
+    pub user_turns: i64
+    pub subagents: i64
+}
+
+@json
+pub struct ModelUsd {
+    pub model: String
+    pub usd: f64
+}
+
+@json
+pub struct CostKinds {
+    pub input: f64
+    pub output: f64
+    pub cache_read: f64
+    pub cache_write: f64
+}
+
+@json
+pub struct DayUsd {
+    pub date: String
+    pub usd: f64
+}
+
+@json
+pub struct Cost {
+    pub total_usd: f64
+    pub by_model: List<ModelUsd>
+    pub by_kind: CostKinds
+    pub per_day_usd: f64
+    pub most_expensive_day: DayUsd
+    pub plan_usd: f64?
+    pub value_multiple: f64?
+}
+
+@json
+pub struct ModelStat {
+    pub model: String
+    pub label: String
+    pub family: String
+    pub requests: i64
+    pub tokens: i64
+    pub output: i64
+    pub share: f64
+    pub usd: f64
+    pub first: String
+}
+
+@json
+pub struct EffortStat {
+    pub effort: String
+    pub requests: i64
+    pub share: f64
+}
+
+@json
+pub struct Daily {
+    pub date: String
+    pub requests: i64
+    pub tokens: i64
+    pub usd: f64
+    pub threads: i64
+    pub commits: i64
+}
+
+@json
+pub struct Span {
+    pub days: i64
+    pub from: String
+    pub to: String
+}
+
+@json
+pub struct NightOwl {
+    pub score: i64
+    pub late_share: f64
+    pub latest: String
+    pub label: String
+}
+
+@json
+pub struct EarlyBird {
+    pub earliest: String
+}
+
+@json
+pub struct Time {
+    pub heatmap: List<List<i64>>
+    pub hours: List<i64>
+    pub weekdays: List<i64>
+    pub daily: List<Daily>
+    pub peak_hour: i64
+    pub peak_weekday: i64
+    pub streak: Span
+    pub current_streak: Span
+    pub night_owl: NightOwl
+    pub early_bird: EarlyBird
+}
+
+@json
+pub struct BusiestDay {
+    pub date: String
+    pub requests: i64
+    pub tokens: i64
+    pub usd: f64
+    pub top_project: String
+}
+
+@json
+pub struct ThreadRecord {
+    pub title: String
+    pub project: String
+    pub turns: i64
+    pub messages: i64
+    pub hours: f64
+    pub tokens: i64
+    pub usd: f64
+}
+
+@json
+pub struct RequestRecord {
+    pub at: String
+    pub model: String
+    pub context: i64
+    pub output: i64
+    pub project: String
+}
+
+@json
+pub struct TurnRecord {
+    pub title: String
+    pub project: String
+    pub minutes: f64
+    pub calls: i64
+}
+
+@json
+pub struct HourRecord {
+    pub at: String
+    pub requests: i64
+}
+
+@json
+pub struct Records {
+    pub busiest_day: BusiestDay
+    pub longest_thread: ThreadRecord
+    pub most_expensive_thread: ThreadRecord
+    pub biggest_request: RequestRecord
+    pub longest_output: RequestRecord
+    pub longest_turn: TurnRecord
+    pub most_tools_in_turn: TurnRecord
+    pub busiest_hour: HourRecord
+}
+
+@json
+pub struct Cache {
+    pub hit_rate: f64
+    pub read: i64
+    pub write: i64
+    pub saved_usd: f64
+}
+
+@json
+pub struct ModelSpeed {
+    pub model: String
+    pub ttft_p50_ms: i64
+    pub latency_p50_ms: i64
+    pub tokens_per_sec_p50: f64
+}
+
+@json
+pub struct Speed {
+    pub latency_p50_ms: i64
+    pub latency_p90_ms: i64
+    pub ttft_p50_ms: i64
+    pub ttft_p90_ms: i64
+    pub slowest_ms: i64
+    pub tokens_per_sec_p50: f64
+    pub by_model: List<ModelSpeed>
+}
+
+@json
+pub struct StatusCount {
+    pub status: i64
+    pub count: i64
+}
+
+@json
+pub struct DayCount {
+    pub date: String
+    pub count: i64
+}
+
+@json
+pub struct Failures {
+    pub count: i64
+    pub rate: f64
+    pub by_status: List<StatusCount>
+    pub worst_day: DayCount
+}
+
+@json
+pub struct ClosestCall {
+    pub at: String
+    pub window: String
+    pub utilization: f64
+}
+
+@json
+pub struct Limits {
+    pub near_misses: i64
+    pub max_utilization: f64
+    pub windows_maxed: i64
+    pub resets_claimed: i64
+    pub resets_available: i64
+    pub accounts: i64
+    pub closest_call: ClosestCall
+    pub readings: i64
+}
+
+@json
+pub struct Project {
+    pub name: String
+    pub requests: i64
+    pub tokens: i64
+    pub usd: f64
+    pub threads: i64
+    pub share: f64
+    pub first: String
+    pub last: String
+    pub top_model: String
+    pub commits: i64
+}
+
+@json
+pub struct AppStat {
+    pub app: String
+    pub requests: i64
+    pub share: f64
+}
+
+@json
+pub struct MachineStat {
+    pub machine: String
+    pub label: String
+    pub requests: i64
+    pub share: f64
+}
+
+@json
+pub struct ToolStat {
+    pub name: String
+    pub calls: i64
+    pub share: f64
+}
+
+@json
+pub struct FileStat {
+    pub path: String
+    pub edits: i64
+}
+
+@json
+pub struct ProjectThreads {
+    pub project: String
+    pub threads: i64
+}
+
+@json
+pub struct Threads {
+    pub count: i64
+    pub completed: i64
+    pub interrupted: i64
+    pub failed: i64
+    pub avg_turns: f64
+    pub median_turns: f64
+    pub subagents: i64
+    pub delegated: i64
+    pub by_project: List<ProjectThreads>
+}
+
+@json
+pub struct RepoStat {
+    pub repo: String
+    pub commits: i64
+    pub added: i64
+    pub deleted: i64
+}
+
+@json
+pub struct CommitDay {
+    pub date: String
+    pub commits: i64
+}
+
+@json
+pub struct FirstCommit {
+    pub at: String
+    pub repo: String
+    pub subject: String
+}
+
+@json
+pub struct Github {
+    pub commits: i64
+    pub prs_opened: i64
+    pub prs_merged: i64
+    pub lines_added: i64
+    pub lines_deleted: i64
+    pub repos_touched: i64
+    pub repos: List<RepoStat>
+    pub streak: Span
+    pub commits_per_thread: f64
+    pub threads_with_commits: i64
+    pub busiest_day: CommitDay
+    pub first_commit: FirstCommit
+}
+
+@json
+pub struct Month {
+    pub month: String
+    pub label: String
+    pub requests: i64
+    pub tokens: i64
+    pub usd: f64
+    pub threads: i64
+    pub commits: i64
+    pub top_project: String
+    pub top_model: String
+    pub active_days: i64
+}
+
+@json
+pub struct First {
+    pub what: String
+    pub at: String
+    pub detail: String
+}
+
+@json
+pub struct Comparison {
+    pub id: String
+    pub value: f64
+    pub unit: String
+    pub text: String
+}
+
+@json
+pub struct Trait {
+    pub id: String
+    pub label: String
+    pub score: f64
+    pub pole: List<String>
+}
+
+@json
+pub struct Personality {
+    pub code: String
+    pub name: String
+    pub blurb: String
+    pub traits: List<Trait>
+}
+
+@json
+pub struct Share {
+    pub top_model: String
+    pub top_project: String
+    pub tokens: i64
+    pub usd: f64
+    pub streak: i64
+    pub personality: String
+    pub peak_hour: i64
+    pub top_tool: String
+    pub commits: i64
+}
+
+@json
+pub struct Wrapped {
+    pub meta: Meta
+    pub totals: Totals
+    pub cost: Cost
+    pub models: List<ModelStat>
+    pub effort: List<EffortStat>
+    pub time: Time
+    pub records: Records
+    pub cache: Cache
+    pub speed: Speed
+    pub failures: Failures
+    pub limits: Limits
+    pub projects: List<Project>
+    pub apps: List<AppStat>
+    pub machines: List<MachineStat>
+    pub tools: List<ToolStat>
+    pub files: List<FileStat>
+    pub threads: Threads
+    pub github: Github
+    pub months: List<Month>
+    pub firsts: List<First>
+    pub comparisons: List<Comparison>
+    pub personality: Personality
+    pub share: Share
+}

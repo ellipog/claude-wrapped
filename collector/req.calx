@@ -1,0 +1,63 @@
+// One API request, as every source writes it into the store's req table.
+import std.sqlite.{Database, Statement, SqliteError}
+
+pub struct Req {
+    pub src: String
+    pub machine: String
+    pub ts: i64
+    pub model: String
+    pub effort: String
+    pub input: i64
+    pub output: i64
+    pub reasoning: i64
+    pub cread: i64
+    pub cwrite: i64
+    pub cwrite_1h: i64
+    pub latency: i64
+    pub ttft: i64
+    pub failed: i64
+    pub status: i64
+    pub account: String
+    pub app: String
+    pub project: String
+    pub session: String
+    pub msg: String
+    pub tools: i64
+    pub sidechain: i64
+    pub cost: f64    // USD when the source knows it, else 0
+}
+
+pub fn new_req(src: own String, machine: own String) -> Req {
+    return Req { src: src, machine: machine, ts: 0, model: String(), effort: String(), input: 0, output: 0, reasoning: 0, cread: 0, cwrite: 0, cwrite_1h: 0, latency: 0, ttft: 0, failed: 0, status: 0, account: String(), app: String(), project: String(), session: String(), msg: String(), tools: 0, sidechain: 0, cost: 0.0 }
+}
+
+pub fn req_insert(db: Database) -> Statement ! SqliteError {
+    return try db.prepare(String("INSERT INTO req (src, machine, ts, model, effort, input, output, reasoning, cread, cwrite, cwrite_1h, latency, ttft, failed, status, account, app, project, session, msg, tools, sidechain, cost) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"))
+}
+
+pub fn put_req(st: Statement, r: Req) ! SqliteError {
+    try st.bind_text(1, r.src.copy())
+    try st.bind_text(2, r.machine.copy())
+    try st.bind_int(3, r.ts)
+    try st.bind_text(4, r.model.copy())
+    try st.bind_text(5, r.effort.copy())
+    try st.bind_int(6, r.input)
+    try st.bind_int(7, r.output)
+    try st.bind_int(8, r.reasoning)
+    try st.bind_int(9, r.cread)
+    try st.bind_int(10, r.cwrite)
+    try st.bind_int(11, r.cwrite_1h)
+    try st.bind_int(12, r.latency)
+    try st.bind_int(13, r.ttft)
+    try st.bind_int(14, r.failed)
+    try st.bind_int(15, r.status)
+    try st.bind_text(16, r.account.copy())
+    try st.bind_text(17, r.app.copy())
+    try st.bind_text(18, r.project.copy())
+    try st.bind_text(19, r.session.copy())
+    try st.bind_text(20, r.msg.copy())
+    try st.bind_int(21, r.tools)
+    try st.bind_int(22, r.sidechain)
+    try st.bind_real(23, r.cost)
+    _ = try st.run()
+}

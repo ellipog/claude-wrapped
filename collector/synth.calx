@@ -1,0 +1,266 @@
+// A made-up Wrapped, for sample/wrapped.sample.json, screenshots and building the UI without
+// real data. Nothing here comes from the store.
+import std.random.{Random}
+import std.time.{DateTime}
+import contract.{Wrapped, Meta, Source, Matching, MatchSource, Totals, Cost, ModelUsd, CostKinds, DayUsd, ModelStat, EffortStat, Daily, Span, NightOwl, EarlyBird, Time, BusiestDay, ThreadRecord, RequestRecord, TurnRecord, HourRecord, Records, Cache, ModelSpeed, Speed, StatusCount, DayCount, Failures, ClosestCall, Limits, Project, AppStat, MachineStat, ToolStat, FileStat, ProjectThreads, Threads, RepoStat, CommitDay, FirstCommit, Github, Month, First, Comparison, Trait, Share}
+import personality.{personality_for}
+
+fn day(start: DateTime, n: i64) -> String {
+    return start.add_days(n).format("%Y-%m-%d")
+}
+
+fn f(n: i64) -> f64 {
+    return f64.nearest(n)
+}
+
+fn round2(x: f64) -> f64 {
+    return f64.nearest(i64.saturate(x * 100.0)) / 100.0
+}
+
+pub fn synthetic(seed: u64) -> Wrapped {
+    var r = Random.new(seed)
+    let start = DateTime.new(2026, 10, 21) ?? DateTime.new(2026, 1, 1)!
+    let days: i64 = 47
+
+    // Requests per day: a slow start, a ramp through November, weekends lighter, a few spikes.
+    var daily: List<Daily> = []
+    var total_req: i64 = 0
+    var total_tokens: i64 = 0
+    var total_usd = 0.0
+    var best = 0usize
+    var active: i64 = 0
+    for i in 0..days {
+        let d = start.add_days(i)
+        let ramp = 900.0 + f(i) * 260.0
+        var mult = 1.0
+        if d.weekday() >= 5 {
+            mult = 0.55
+        }
+        if r.chance(0.08) {
+            mult = 2.4
+        }
+        var req = i64.saturate(ramp * mult * r.uniform(0.6, 1.4))
+        if r.chance(0.04) {
+            req = 0
+        }
+        if req > 0 {
+            active += 1
+        }
+        let tokens = req * (90_000 + r.range(0, 60_000))
+        let usd = round2(f(tokens) * 0.0000011)
+        daily.push(Daily { date: d.format("%Y-%m-%d"), requests: req, tokens: tokens, usd: usd, threads: req / 140 + 1, commits: r.range(0, 14) })
+        total_req += req
+        total_tokens += tokens
+        total_usd += usd
+        if req > daily[best].requests {
+            best = daily.len() - 1
+        }
+    }
+    total_usd = round2(total_usd)
+
+    // Hour x weekday: busy late evenings, a lunch bump, quiet mornings.
+    let hour_weight: List<f64> = [0.9, 0.7, 0.45, 0.25, 0.1, 0.05, 0.05, 0.1, 0.25, 0.45, 0.6, 0.7, 0.75, 0.7, 0.75, 0.8, 0.85, 0.8, 0.75, 0.85, 1.0, 1.1, 1.15, 1.05]
+    var heat: List<List<i64>> = []
+    var hours: List<i64> = []
+    for _ in 0..24 {
+        hours.push(0)
+    }
+    var weekdays: List<i64> = []
+    let per_cell = f(total_req) / (7.0 * 13.0)
+    for w in 0..7 {
+        var row: List<i64> = []
+        var sum: i64 = 0
+        for h in 0usize..24 {
+            var wd = 1.0
+            if w >= 5 {
+                wd = 0.6
+            }
+            let v = i64.saturate(per_cell * hour_weight[h] * wd * r.uniform(0.7, 1.3))
+            row.push(v)
+            hours[h] += v
+            sum += v
+        }
+        heat.push(row)
+        weekdays.push(sum)
+    }
+
+    let input = total_tokens / 400
+    let output = total_tokens / 55
+    let cache_write = total_tokens / 22
+    let cache_read = total_tokens - input - output - cache_write
+    let reasoning = output / 3
+
+    let model_names: List<String> = ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5"]
+    let model_labels: List<String> = ["Opus 5.5", "Fable 5.2", "Sonnet 5.5", "Haiku 5.5", "Opus 5"]
+    let model_family: List<String> = ["opus", "fable", "sonnet", "haiku", "opus"]
+    let model_split: List<f64> = [0.71, 0.14, 0.08, 0.05, 0.02]
+    let model_first: List<String> = ["2026-10-21T22:05:47+02:00", "2026-11-09T19:12:03+01:00", "2026-10-23T14:40:11+02:00", "2026-10-22T09:02:55+02:00", "2026-10-21T22:06:30+02:00"]
+    var models: List<ModelStat> = []
+    var by_model: List<ModelUsd> = []
+    for i in 0usize..5 {
+        let req = i64.saturate(f(total_req) * model_split[i])
+        let tok = i64.saturate(f(total_tokens) * model_split[i])
+        let usd = round2(total_usd * model_split[i] * (if i == 1 { 1.8 } else { 0.9 }))
+        models.push(ModelStat { model: model_names[i].copy(), label: model_labels[i].copy(), family: model_family[i].copy(), requests: req, tokens: tok, output: tok / 55, share: round2(model_split[i] * 100.0), usd: usd, first: model_first[i].copy() })
+        by_model.push(ModelUsd { model: model_names[i].copy(), usd: usd })
+    }
+
+    let effort_names: List<String> = ["high", "xhigh", "medium", "max", "low", "ultrathink"]
+    let effort_split: List<f64> = [0.38, 0.27, 0.19, 0.09, 0.05, 0.02]
+    var effort: List<EffortStat> = []
+    for i in 0usize..effort_names.len() {
+        effort.push(EffortStat { effort: effort_names[i].copy(), requests: i64.saturate(f(total_req) * effort_split[i]), share: round2(effort_split[i] * 100.0) })
+    }
+
+    let project_names: List<String> = ["orbit", "lattice", "pixel-forge", "kiln", "tidewater", "Work", "notes", "scratch"]
+    let project_split: List<f64> = [0.31, 0.22, 0.14, 0.11, 0.08, 0.07, 0.04, 0.03]
+    var projects: List<Project> = []
+    for i in 0usize..project_names.len() {
+        let req = i64.saturate(f(total_req) * project_split[i])
+        let tok = i64.saturate(f(total_tokens) * project_split[i])
+        projects.push(Project { name: project_names[i].copy(), requests: req, tokens: tok, usd: round2(total_usd * project_split[i]), threads: i64.saturate(project_split[i] * 1300.0), share: round2(project_split[i] * 100.0), first: day(start, i64.wrap(i) * 3), last: day(start, days - 1 - i64.wrap(i)), top_model: model_names[if i == 2 { 1usize } else { 0usize }].copy(), commits: i64.saturate(project_split[i] * 900.0) })
+    }
+
+    let tool_names: List<String> = ["Bash", "Read", "Edit", "Grep", "Write", "TodoWrite", "Glob", "WebFetch", "Agent", "WebSearch", "mcp:acta", "mcp:t3-code"]
+    let tool_split: List<f64> = [0.36, 0.22, 0.14, 0.08, 0.05, 0.04, 0.03, 0.02, 0.02, 0.015, 0.02, 0.015]
+    let tool_total: i64 = 412_306
+    var tools: List<ToolStat> = []
+    for i in 0usize..tool_names.len() {
+        tools.push(ToolStat { name: tool_names[i].copy(), calls: i64.saturate(f(tool_total) * tool_split[i]), share: round2(tool_split[i] * 100.0) })
+    }
+
+    let files: List<FileStat> = [
+        FileStat { path: "orbit/src/server.ts", edits: 812 },
+        FileStat { path: "lattice/compiler/check.lx", edits: 640 },
+        FileStat { path: "orbit/src/ui/thread-view.tsx", edits: 533 },
+        FileStat { path: "pixel-forge/shaders/dither.glsl", edits: 402 },
+        FileStat { path: "kiln/README.md", edits: 377 },
+        FileStat { path: "lattice/std/json.lx", edits: 351 },
+        FileStat { path: "tidewater/app/routes.ts", edits: 290 },
+        FileStat { path: "orbit/package.json", edits: 244 },
+        FileStat { path: "pixel-forge/index.html", edits: 198 },
+        FileStat { path: "kiln/src/main.rs", edits: 176 },
+    ]
+
+    var months: List<Month> = []
+    let month_names: List<String> = ["October", "November", "December"]
+    let month_keys: List<String> = ["2026-10", "2026-11", "2026-12"]
+    for mi in 0usize..3 {
+        var req: i64 = 0
+        var tok: i64 = 0
+        var usd = 0.0
+        var th: i64 = 0
+        var cm: i64 = 0
+        var act: i64 = 0
+        for d in daily {
+            if d.date.starts_with(month_keys[mi]) {
+                req += d.requests
+                tok += d.tokens
+                usd += d.usd
+                th += d.threads
+                cm += d.commits
+                if d.requests > 0 {
+                    act += 1
+                }
+            }
+        }
+        months.push(Month { month: month_keys[mi].copy(), label: month_names[mi].copy(), requests: req, tokens: tok, usd: round2(usd), threads: th, commits: cm, top_project: project_names[mi].copy(), top_model: model_names[if mi == 2 { 1usize } else { 0usize }].copy(), active_days: act })
+    }
+
+    var thread_count: i64 = 0
+    var commits: i64 = 0
+    for d in daily {
+        thread_count += d.threads
+        commits += d.commits
+    }
+
+    let night_share = 0.41
+    let traits: List<Trait> = [
+        Trait { id: "night", label: "Night owl", score: 0.78, pole: ["Day", "Night"] },
+        Trait { id: "depth", label: "Deep diver", score: 0.66, pole: ["Quick", "Deep"] },
+        Trait { id: "build", label: "Builder", score: 0.83, pole: ["Talk", "Build"] },
+        Trait { id: "fleet", label: "Fleet commander", score: 0.58, pole: ["Solo", "Fleet"] },
+    ]
+    let persona = personality_for(traits)
+    let busiest = daily[best].copy()
+
+    return Wrapped {
+        meta: Meta {
+            generated_at: "2026-12-06T09:00:00+01:00",
+            year: 2026,
+            tz: "Europe/Oslo",
+            from: day(start, 0),
+            to: day(start, days - 1),
+            days: days,
+            synthetic: true,
+            sources: [
+                Source { id: "proxy", label: "Proxy events", rows: total_req * 7 / 10, from: "2026-11-11", to: day(start, days - 1), status: "ok", note: "" },
+                Source { id: "proxy-t3", label: "Imported T3 turns", rows: 101_018, from: "2026-10-22", to: "2026-11-12", status: "ok", note: "" },
+                Source { id: "cc:windows", label: "Claude Code logs (Windows)", rows: 512_331, from: "2026-11-04", to: "2026-12-04", status: "ok", note: "" },
+                Source { id: "t3:windows", label: "T3 threads (Windows)", rows: 1045, from: "2026-10-21", to: "2026-12-04", status: "ok", note: "" },
+                Source { id: "cc:vps", label: "Claude Code logs (VPS)", rows: 21_877, from: "2026-11-10", to: day(start, days - 1), status: "ok", note: "" },
+                Source { id: "t3:vps", label: "T3 threads (VPS)", rows: 46, from: "2026-11-11", to: day(start, days - 1), status: "ok", note: "" },
+                Source { id: "cc:desktop", label: "Claude Code logs (desktop)", rows: 48_201, from: "2026-12-04", to: day(start, days - 1), status: "ok", note: "" },
+                Source { id: "t3:desktop", label: "T3 threads (desktop)", rows: 222, from: "2026-12-04", to: day(start, days - 1), status: "ok", note: "" },
+                Source { id: "github", label: "GitHub", rows: commits, from: day(start, 0), to: day(start, days - 1), status: "ok", note: "" },
+                Source { id: "mac", label: "MacBook", rows: 0, from: "", to: "", status: "missing", note: "Run the export script" },
+            ],
+            matching: Matching { proxy_events: total_req * 7 / 10, matched: total_req * 6 / 10, matched_pct: 85.7, by_source: [MatchSource { source: "cc:windows", records: 400_000, matched: 371_000 }, MatchSource { source: "cc:vps", records: 21_877, matched: 20_102 }], by_account: [MatchSource { source: "acct-1a2b3c", records: 120_000, matched: 110_000 }, MatchSource { source: "work", records: 60_000, matched: 41_000 }], unattributed_requests: total_req / 12, attributed_pct: 91.7 },
+        },
+        totals: Totals { requests: total_req, input: input, output: output, reasoning: reasoning, cache_read: cache_read, cache_write: cache_write, tokens: total_tokens, active_days: active, threads: thread_count, sessions: thread_count * 3 / 2, projects: i64.wrap(project_names.len()) + 23, tool_calls: tool_total, failures: total_req / 160, active_hours: 612.5, user_turns: thread_count * 6, subagents: 1_184 },
+        cost: Cost { total_usd: total_usd, by_model: by_model, by_kind: CostKinds { input: round2(total_usd * 0.04), output: round2(total_usd * 0.31), cache_read: round2(total_usd * 0.41), cache_write: round2(total_usd * 0.24) }, per_day_usd: round2(total_usd / f(days)), most_expensive_day: DayUsd { date: busiest.date.copy(), usd: busiest.usd }, plan_usd: some(620.0), value_multiple: some(round2(total_usd / 620.0)) },
+        models: models,
+        effort: effort,
+        time: Time {
+            heatmap: heat,
+            hours: hours,
+            weekdays: weekdays,
+            daily: daily,
+            peak_hour: 22,
+            peak_weekday: 2,
+            streak: Span { days: 23, from: "2026-11-08", to: "2026-11-30" },
+            current_streak: Span { days: 6, from: "2026-12-01", to: "2026-12-06" },
+            night_owl: NightOwl { score: 78, late_share: round2(night_share * 100.0), latest: "04:52", label: "Night owl" },
+            early_bird: EarlyBird { earliest: "06:41" },
+        },
+        records: Records {
+            busiest_day: BusiestDay { date: busiest.date.copy(), requests: busiest.requests, tokens: busiest.tokens, usd: busiest.usd, top_project: "orbit" },
+            longest_thread: ThreadRecord { title: "Rewrite the sync engine", project: "orbit", turns: 184, messages: 2_210, hours: 31.5, tokens: 412_000_000, usd: 402.17 },
+            most_expensive_thread: ThreadRecord { title: "Port the checker to the new IR", project: "lattice", turns: 96, messages: 1_480, hours: 14.2, tokens: 380_000_000, usd: 517.80 },
+            biggest_request: RequestRecord { at: "2026-11-27T01:14:09+01:00", model: "claude-opus-5-5", context: 941_337, output: 3_802, project: "lattice" },
+            longest_output: RequestRecord { at: "2026-11-18T22:40:51+01:00", model: "claude-fable-5-2", context: 210_004, output: 61_440, project: "pixel-forge" },
+            longest_turn: TurnRecord { title: "Make every benchmark pass", project: "lattice", minutes: 213.0, calls: 0 },
+            most_tools_in_turn: TurnRecord { title: "Clean up the test suite", project: "kiln", minutes: 0.0, calls: 642 },
+            busiest_hour: HourRecord { at: "2026-11-20T23:00", requests: 1_904 },
+        },
+        cache: Cache { hit_rate: 93.4, read: cache_read, write: cache_write, saved_usd: round2(total_usd * 4.1) },
+        speed: Speed { latency_p50_ms: 6_420, latency_p90_ms: 21_900, ttft_p50_ms: 1_480, ttft_p90_ms: 4_310, slowest_ms: 598_221, tokens_per_sec_p50: 61.5, by_model: [ModelSpeed { model: "claude-opus-5-5", ttft_p50_ms: 1_510, latency_p50_ms: 6_800, tokens_per_sec_p50: 58.0 }, ModelSpeed { model: "claude-fable-5-2", ttft_p50_ms: 2_240, latency_p50_ms: 9_100, tokens_per_sec_p50: 44.2 }, ModelSpeed { model: "claude-haiku-5-5", ttft_p50_ms: 410, latency_p50_ms: 1_200, tokens_per_sec_p50: 190.0 }] },
+        failures: Failures { count: total_req / 160, rate: 0.62, by_status: [StatusCount { status: 529, count: 210 }, StatusCount { status: 429, count: 141 }, StatusCount { status: 500, count: 64 }, StatusCount { status: 400, count: 33 }], worst_day: DayCount { date: "2026-11-24", count: 96 } },
+        limits: Limits { near_misses: 37, max_utilization: 0.99, windows_maxed: 4, resets_claimed: 3, resets_available: 2, accounts: 3, closest_call: ClosestCall { at: "2026-11-29T21:02:00+01:00", window: "7d", utilization: 0.99 }, readings: 15_679 },
+        projects: projects,
+        apps: [AppStat { app: "T3 Code", requests: total_req * 78 / 100, share: 78.0 }, AppStat { app: "Agent SDK", requests: total_req * 11 / 100, share: 11.0 }, AppStat { app: "Claude Desktop", requests: total_req * 5 / 100, share: 5.0 }, AppStat { app: "Bots", requests: total_req * 4 / 100, share: 4.0 }, AppStat { app: "Claude Code CLI", requests: total_req * 2 / 100, share: 2.0 }],
+        machines: [MachineStat { machine: "windows", label: "Windows desktop", requests: total_req * 52 / 100, share: 52.0 }, MachineStat { machine: "vps", label: "VPS", requests: total_req * 33 / 100, share: 33.0 }, MachineStat { machine: "desktop", label: "Linux desktop", requests: total_req * 13 / 100, share: 13.0 }, MachineStat { machine: "mac", label: "MacBook", requests: total_req * 2 / 100, share: 2.0 }],
+        tools: tools,
+        files: files,
+        threads: Threads { count: thread_count, completed: thread_count * 86 / 100, interrupted: thread_count * 11 / 100, failed: thread_count * 3 / 100, avg_turns: 7.4, median_turns: 4.0, subagents: 1_184, delegated: 233, by_project: [ProjectThreads { project: "orbit", threads: 402 }, ProjectThreads { project: "lattice", threads: 286 }, ProjectThreads { project: "pixel-forge", threads: 182 }] },
+        github: Github { commits: commits, prs_opened: 214, prs_merged: 187, lines_added: 486_220, lines_deleted: 201_904, repos_touched: 19, repos: [RepoStat { repo: "example/orbit", commits: commits * 34 / 100, added: 160_000, deleted: 70_000 }, RepoStat { repo: "example/lattice", commits: commits * 27 / 100, added: 140_000, deleted: 52_000 }, RepoStat { repo: "example/pixel-forge", commits: commits * 15 / 100, added: 61_000, deleted: 20_000 }, RepoStat { repo: "example/kiln", commits: commits * 9 / 100, added: 40_000, deleted: 22_000 }], streak: Span { days: 19, from: "2026-11-12", to: "2026-11-30" }, commits_per_thread: 0.42, threads_with_commits: 377, busiest_day: CommitDay { date: "2026-11-20", commits: 61 }, first_commit: FirstCommit { at: "2026-10-22T00:41:12+02:00", repo: "example/orbit", subject: "Add the first sync test" } },
+        months: months,
+        firsts: [
+            First { what: "First thread", at: "2026-10-21T22:05:47+02:00", detail: "Set up the project" },
+            First { what: "First Opus 5.5 call", at: "2026-10-21T22:05:51+02:00", detail: "" },
+            First { what: "First commit", at: "2026-10-22T00:41:12+02:00", detail: "example/orbit" },
+            First { what: "First subagent", at: "2026-10-24T13:20:02+02:00", detail: "" },
+            First { what: "First Fable 5.2 call", at: "2026-11-09T19:12:03+01:00", detail: "" },
+            First { what: "First 1M-token context", at: "2026-11-27T01:14:09+01:00", detail: "" },
+        ],
+        comparisons: [
+            Comparison { id: "books", value: round2(f(output) / 120_000.0), unit: "novels", text: "written out by Claude" },
+            Comparison { id: "read", value: round2(f(total_tokens) / 120_000.0), unit: "novels", text: "read, counting every cached re-read" },
+            Comparison { id: "typing", value: round2(f(output) * 0.75 / 40.0 / 60.0 / 24.0), unit: "days", text: "of non-stop typing at 40 words a minute" },
+            Comparison { id: "wikipedia", value: round2(f(total_tokens) / 6_000_000_000.0), unit: "Wikipedias", text: "of English Wikipedia text" },
+            Comparison { id: "waiting", value: 612.5, unit: "hours", text: "of Claude working while you waited" },
+        ],
+        personality: persona,
+        share: Share { top_model: "Opus 5.5", top_project: "orbit", tokens: total_tokens, usd: total_usd, streak: 23, personality: "", peak_hour: 22, top_tool: "Bash", commits: commits },
+    }
+}

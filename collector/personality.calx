@@ -1,0 +1,59 @@
+// The Claude personality: four traits scored 0 to 1, one letter per trait. The front end has
+// the final names and copy for each code (web/copy.js); these are the fallbacks.
+import contract.{Personality, Trait}
+
+fn letter(t: Trait, low: str, high: str) -> String {
+    if t.score >= 0.5 {
+        return String(high)
+    }
+    return String(low)
+}
+
+pub fn code_for(traits: List<Trait>) -> String {
+    var code = String()
+    for t in traits {
+        if t.id == "night" {
+            code.push_str(letter(t, "D", "N"))
+        } else if t.id == "depth" {
+            code.push_str(letter(t, "Q", "P"))
+        } else if t.id == "build" {
+            code.push_str(letter(t, "T", "B"))
+        } else if t.id == "fleet" {
+            code.push_str(letter(t, "S", "F"))
+        }
+    }
+    return code
+}
+
+fn name_for(code: String) -> String {
+    let names: List<(str, str)> = [
+        ("DQTS", "Google With Extra Steps"),
+        ("DQTF", "The Answer Shopper"),
+        ("DQBS", "The One-Line Wonder"),
+        ("DQBF", "The Micromanager"),
+        ("DPTS", "All Talk, No Commits"),
+        ("DPTF", "Death by Committee"),
+        ("DPBS", "The Tunnel Visionary"),
+        ("DPBF", "The Middle Manager"),
+        ("NQTS", "The \"u up?\" Texter"),
+        ("NQTF", "The Group Chat Menace"),
+        ("NQBS", "The Hotfix Gremlin"),
+        ("NQBF", "The Token Arsonist"),
+        ("NPTS", "The Rabbit Hole Tenant"),
+        ("NPTF", "The Midnight Cult Leader"),
+        ("NPBS", "The Cave Dweller"),
+        ("NPBF", "The Sleepless Overlord"),
+    ]
+    for (c, n) in names {
+        if code == c {
+            return String(n)
+        }
+    }
+    return String("The Unclassifiable")
+}
+
+pub fn personality_for(traits: own List<Trait>) -> Personality {
+    let code = code_for(traits.copy())
+    let name = name_for(code.copy())
+    return Personality { code: code, name: name, blurb: String(), traits: traits }
+}

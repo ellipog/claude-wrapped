@@ -1,0 +1,111 @@
+// Runs tools/screens/selftest.html in headless Chromium and prints what passed and failed.
+// The page drives the app in real time (taps, holds, swipes, keys), so this talks to Chromium
+// over the DevTools protocol and waits for the page to finish.
+//
+//   calx serve . --port 8787             from the repo root, in another terminal
+//   calx tools/screens/selftest.calx     from the repo root
+//   calx tools/screens/selftest.calx 'http://127.0.0.1:8787/tools/screens/selftest.html?app=/web/'
+//   calx tools/screens/selftest.calx 'http://127.0.0.1:8787/tools/screens/savetest.html'     the save buttons
+import std.env.{args}
+import std.http.{fetch}
+import std.http.websocket.{Message, WebSocket, connect}
+import std.json
+import std.json.{Json}
+import std.process.{Command, Stdio, exit}
+import std.thread
+
+// The value of a JavaScript expression in the page, as text.
+fn eval(ws: WebSocket, id: i64, expression: str) -> String ! Error {
+    var ask = String(#"{"id":"#)
+    ask.push_str("{id}")
+    ask.push_str(#","method":"Runtime.evaluate","params":{"returnByValue":true,"expression":"#)
+    ask.push_str("{Json.Str(String(expression))}")
+    ask.push_str(#"}}"#)
+    try ws.send_text(ask)
+    while let Message.Text(t) = try ws.receive(10000) {
+        let reply = try json.parse(t)
+        if (reply.get("id") ?? Json.Null).as_i64() == some(id) {
+            return (reply.pointer("/result/result/value") ?? Json.Null).as_str() ?? String()
+        }
+    }
+    return String()
+}
+
+fn main() ! Error {
+    let a = args()
+    var page = String("http://127.0.0.1:8787/tools/screens/selftest.html")
+    if a.len() > 0 {
+        page = a[0].copy()
+    }
+    let port = 9333
+    let browser = try Command.new(String("chromium")).args([
+        String("--headless"), String("--no-sandbox"), String("--hide-scrollbars"), String("--enable-unsafe-swiftshader"),
+        String("--window-size=500,900"), "--remote-debugging-port={port}", page.copy(),
+    ]).stdout(Stdio.Null).stderr(Stdio.Null).spawn()
+
+    // Wait for the browser to list the page.
+    var socket = String()
+    for _ in 0..100 {
+        unsafe { thread.sleep(200000000) }
+        match fetch("http://127.0.0.1:{port}/json/list", timeout_ms: 2000) {
+            ok(resp) => {
+                let tabs = match json.parse(String.from_utf8(resp.body) ?? String()) {
+                    ok(v) => v,
+                    err(_) => Json.Null,
+                }
+                for i in 0..tabs.len() {
+                    let tab = tabs.at(i) ?? Json.Null
+                    let url = (tab.get("url") ?? Json.Null).as_str() ?? String()
+                    if url.contains("test.html") {
+                        socket = (tab.get("webSocketDebuggerUrl") ?? Json.Null).as_str() ?? String()
+                    }
+                }
+            },
+            err(_) => {},
+        }
+        if not socket.is_empty() {
+            break
+        }
+    }
+    if socket.is_empty() {
+        browser.kill()
+        fail "chromium didn't open the page"
+    }
+
+    let ws = try connect(socket.copy())
+    var out = String()
+    var id: i64 = 1
+    for _ in 0..240 {
+        unsafe { thread.sleep(1000000000) }
+        id += 1
+        if (try eval(ws, id, "document.documentElement.dataset.done || ''")) == "1" {
+            id += 1
+            out = try eval(ws, id, "document.getElementById('out').textContent")
+            break
+        }
+    }
+    ws.close()
+    browser.kill()
+    if out.is_empty() {
+        fail "the page didn't finish"
+    }
+
+    let report = try json.parse(out.copy())
+    let results = report.get("results") ?? Json.Null
+    for i in 0..results.len() {
+        let r = results.at(i) ?? Json.Null
+        let pass = (r.get("pass") ?? Json.Null).as_bool() ?? false
+        let name = (r.get("name") ?? Json.Null).as_str() ?? String()
+        let detail = (r.get("detail") ?? Json.Null).as_str() ?? String()
+        if pass {
+            println("ok    {name}")
+        } else {
+            println("FAIL  {name}  {detail}")
+        }
+    }
+    let failed = (report.get("failed") ?? Json.Null).as_i64() ?? 1
+    println("{(report.get("passed") ?? Json.Null).as_i64() ?? 0} passed, {failed} failed")
+    if failed > 0 {
+        exit(1)
+    }
+}

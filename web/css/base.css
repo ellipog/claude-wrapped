@@ -1,0 +1,65 @@
+/* Threshold: tokens, type and the parts shared by the story and the dashboard. */
+
+@font-face { font-family: "Jersey 10"; src: url("../fonts/Jersey10-Regular.woff2") format("woff2"); font-display: block; }
+@font-face { font-family: "Departure Mono"; src: url("../fonts/DepartureMono-Regular.woff2") format("woff2"); font-display: block; }
+
+:root {
+  --void: #0B0918; --ink: #15122B; --line: #2A2550; --indigo: #2B1F6B; --violet: #8A70FF;
+  --lime: #B4F13C; --ember: #FF8A3D; --bloom: #FF5FA8; --ice: #5EE6DA; --bone: #F2EEE3; --mute: #A49FC4;
+  --good: #7BD88F; --warn: #F2B33D; --bad: #FF6B6B;
+  --display: "Jersey 10", ui-monospace, monospace;
+  --text: "Departure Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  /* Jersey 10: one letter pixel is 0.054 em, so font-size = module x 18.5185 px. */
+  --jm: 18.5185px;
+  --slam: cubic-bezier(.2, .9, .1, 1);
+  --s: 3px;
+  --stepped: polygon(var(--s) 0, calc(100% - var(--s)) 0, calc(100% - var(--s)) var(--s), 100% var(--s), 100% calc(100% - var(--s)), calc(100% - var(--s)) calc(100% - var(--s)), calc(100% - var(--s)) 100%, var(--s) 100%, var(--s) calc(100% - var(--s)), 0 calc(100% - var(--s)), 0 var(--s), var(--s) var(--s));
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--void); color: var(--bone);
+  font: 16.5px/21px var(--text);
+  -webkit-font-smoothing: antialiased; text-rendering: optimizeSpeed;
+  -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
+  overflow-x: hidden;
+}
+p, ul, ol, dl, dd, h1, h2, h3, figure { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
+button { font: inherit; color: inherit; }
+canvas.px, #bg, .wipe { image-rendering: pixelated; image-rendering: crisp-edges; image-rendering: pixelated; display: block; }
+
+#bg { position: fixed; left: 0; top: 0; z-index: 0; }
+body.is-dashboard #bg { display: none; }
+#app { position: relative; z-index: 1; }
+
+:focus-visible { outline: 3px solid var(--lime); outline-offset: 3px; }
+
+.btn {
+  appearance: none; border: 3px solid currentColor; background: transparent; color: inherit;
+  font: 16.5px/21px var(--text); padding: 9px 15px; cursor: pointer; clip-path: var(--stepped);
+  text-decoration: none; display: inline-block;
+}
+.btn--main { background: var(--accent, var(--lime)); border-color: var(--accent, var(--lime)); color: var(--void); }
+.btn:active { transform: translateY(3px); }
+
+.label { font: 11px/14px var(--text); color: var(--fg2, var(--mute)); }
+
+.boot { position: fixed; inset: 0; display: grid; place-items: center; font: 11px/14px var(--text); color: var(--mute); z-index: 2; }
+.boot b { font: calc(2 * var(--jm))/1 var(--display); color: var(--lime); font-weight: 400; display: block; margin-bottom: 6px; }
+
+/* The floating value that shows a full number or a chart mark's reading. */
+.tip {
+  position: fixed; z-index: 50; pointer-events: none; max-width: min(280px, calc(100vw - 24px));
+  background: var(--bone); color: var(--void); font: 11px/14px var(--text); padding: 6px 9px; clip-path: var(--stepped);
+  white-space: pre-line;
+}
+.tip[hidden] { display: none; }
+.tip b { font-weight: 400; display: block; font-size: 16.5px; line-height: 21px; }
+
+@media (prefers-reduced-motion: reduce) {
+  /* Not on the stage a card is saved from: a saved GIF or video is the animation. */
+  *:not(.xstage *), *:not(.xstage *)::before, *:not(.xstage *)::after { animation-duration: 0.001ms !important; animation-delay: 0ms !important; transition-duration: 0.001ms !important; scroll-behavior: auto !important; }
+}

@@ -1,0 +1,310 @@
+// T3 Code's state database (statev2.sqlite): every project and thread with its title, model,
+// effort, runs and how they ended, messages, tool calls, file changes, subagents, and which
+// Claude Code sessions ran it. Opened read-only; the JSON is read by SQLite's own json_extract.
+import std.fs.{exists}
+import std.sqlite.{Database, Value}
+import store.{clear_source, set_source, mark_source}
+import util.{iso_ms, project_from_cwd, is_work, now_ms}
+// Where one T3 database is, and how its rows are labelled.
+pub struct T3Db {
+    pub src: String
+    pub label: String
+    pub machine: String
+    pub path: String    // statev2.sqlite
+    pub words: List<String>
+}
+
+fn text(row: List<Value>, i: usize) -> String {
+    return row[i].as_text() ?? String()
+}
+
+fn int(row: List<Value>, i: usize) -> i64 {
+    return row[i].as_int() ?? 0
+}
+
+struct ThreadRow {
+    thread: String
+    project: String
+    title: String
+    created: i64
+    updated: i64
+    provider: String
+    model: String
+    effort: String
+    runs: i64
+    completed: i64
+    interrupted: i64
+    failed: i64
+    user_msgs: i64
+    msgs: i64
+    items: i64
+    tool_items: i64
+    files_changed: i64
+    lines_added: i64
+    lines_removed: i64
+    subagent: i64
+    parent: String
+    branch: String
+    sessions: List<String>
+    work_ms: i64
+    tokens_in: i64
+    tokens_out: i64
+    tokens_cached: i64
+    deleted: i64
+    worktree: String
+}
+
+const THREADS: str = #"
+SELECT t.thread_id, COALESCE(p.title, ''), COALESCE(p.workspace_root, ''), t.title, t.created_at, t.updated_at,
+       t.default_provider, COALESCE(json_extract(t.payload_json, '$.modelSelection.model'), ''),
+       COALESCE((SELECT json_extract(o.value, '$.value') FROM json_each(t.payload_json, '$.modelSelection.options') AS o
+                 WHERE json_extract(o.value, '$.id') = 'effort'), ''),
+       COALESCE(json_extract(t.payload_json, '$.branch'), ''), COALESCE(json_extract(t.payload_json, '$.worktreePath'), ''),
+       COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), ''),
+       COALESCE(json_extract(t.payload_json, '$.lineage.parentThreadId'), ''),
+       t.deleted_at IS NOT NULL
+FROM orchestration_v2_projection_threads t
+LEFT JOIN projection_projects p ON p.project_id = t.project_id
+"#
+
+const RUNS: str = #"
+SELECT thread_id, status, requested_at, COALESCE(json_extract(payload_json, '$.startedAt'), requested_at),
+       COALESCE(completed_at, ''), COALESCE(json_extract(payload_json, '$.modelSelection.model'), ''),
+       COALESCE((SELECT json_extract(o.value, '$.value') FROM json_each(payload_json, '$.modelSelection.options') AS o
+                 WHERE json_extract(o.value, '$.id') = 'effort'), '')
+FROM orchestration_v2_projection_runs
+"#
+
+const TURNS: str = #"
+SELECT thread_id, status, COALESCE(started_at, ''), COALESCE(completed_at, ''), COALESCE(json_extract(payload_json, '$.model'), ''),
+       COALESCE(json_extract(payload_json, '$.turnTokenUsage.inputTokens'), 0),
+       COALESCE(json_extract(payload_json, '$.turnTokenUsage.outputTokens'), 0),
+       COALESCE(json_extract(payload_json, '$.turnTokenUsage.cachedInputTokens'), 0)
+FROM orchestration_v2_projection_provider_turns
+"#
+
+const ITEMS: str = #"
+SELECT thread_id, type, COALESCE(json_extract(payload_json, '$.toolName'), ''),
+       COALESCE(json_extract(payload_json, '$.nativeItemRef.nativeId'), turn_item_id),
+       COALESCE(json_extract(payload_json, '$.input.file_path'), json_extract(payload_json, '$.fileName'), ''),
+       COALESCE(json_extract(payload_json, '$.startedAt'), updated_at),
+       CASE WHEN type = 'file_change' THEN COALESCE(json_extract(payload_json, '$.diffStr'), '') ELSE '' END
+FROM orchestration_v2_projection_turn_items
+WHERE type IN ('command_execution', 'dynamic_tool', 'file_change', 'web_search', 'subagent', 'mcp_tool_call', 'web_fetch', 'image_view')
+"#
+
+fn tool_name(kind: String, name: String) -> String {
+    if not name.is_empty() {
+        return name.copy()
+    }
+    if kind == "command_execution" {
+        return String("Bash")
+    }
+    if kind == "file_change" {
+        return String("Edit")
+    }
+    if kind == "web_search" {
+        return String("WebSearch")
+    }
+    if kind == "web_fetch" {
+        return String("WebFetch")
+    }
+    if kind == "subagent" {
+        return String("Agent")
+    }
+    return kind.copy()
+}
+
+// Lines added and removed in a unified diff.
+fn diff_lines(d: String) -> (i64, i64) {
+    var add: i64 = 0
+    var del: i64 = 0
+    for l in d.lines() {
+        if l.starts_with("+++") or l.starts_with("---") {
+            continue
+        }
+        if l.starts_with("+") {
+            add += 1
+        } else if l.starts_with("-") {
+            del += 1
+        }
+    }
+    return (add, del)
+}
+
+fn short_path(file: String, worktree: String, root: String, project: String, words: List<String>) -> String {
+    if file.is_empty() or project == "Work" or is_work(file.copy(), words) {
+        return String()
+    }
+    let p = file.replace("\\", "/")
+    for base in [worktree.replace("\\", "/"), root.replace("\\", "/")] {
+        if not base.is_empty() and p.starts_with("{base}/") {
+            return "{project}/{p[base.len() + 1..]}"
+        }
+    }
+    let low = p.to_lower_root()
+    if let i = low.find("/.t3/worktrees/") {
+        let parts = p[i + 15..].split("/")
+        if parts.len() > 2 {
+            return "{parts[0]}/{parts[2..].join("/")}"
+        }
+    }
+    if let i = low.find("/documents/github/") {
+        return p[i + 18..].copy()
+    }
+    return String()
+}
+
+pub fn extract_t3(db: Database, t: T3Db) ! Error {
+    if not exists(t.path.copy()) {
+        try mark_source(db, t.src.copy(), t.label.copy(), String("missing"), "{t.path} not found")
+        return
+    }
+    let src = t.src.copy()
+    let machine = t.machine.copy()
+    let t3 = match Database.open_read(t.path.copy()) {
+        ok(d) => d,
+        err(e) => {
+            try mark_source(db, src, t.label.copy(), String("error"), "can't open {t.path}: {e}")
+            return
+        },
+    }
+    var threads = Map<String, ThreadRow>()
+    var roots = Map<String, String>()      // thread -> project root, for short paths
+    var order: List<String> = []
+    for row in try t3.query(String(THREADS)) {
+        let id = text(row, 0)
+        let ptitle = text(row, 1)
+        let root = text(row, 2)
+        var title = text(row, 3)
+        let worktree = text(row, 10)
+        var project = String()
+        if is_work(root.copy(), t.words.copy()) or is_work(ptitle.copy(), t.words.copy()) or is_work(worktree.copy(), t.words.copy()) {
+            project = String("Work")
+        } else if not worktree.is_empty() {
+            project = project_from_cwd(worktree.copy(), t.words.copy())
+        }
+        if project.is_empty() {
+            project = project_from_cwd(root.copy(), t.words.copy())
+        }
+        if project.is_empty() or project == "home" {
+            if ptitle == "No project" or ptitle.is_empty() {
+                project = String("scratch")
+            } else {
+                project = ptitle.copy()
+            }
+        }
+        var branch = text(row, 9)
+        if project == "Work" {
+            title = String()
+            branch = String()
+        }
+        let rel = text(row, 11)
+        threads.insert(id.copy(), ThreadRow { thread: id.copy(), project: project, title: title, created: iso_ms(text(row, 4)), updated: iso_ms(text(row, 5)), provider: text(row, 6), model: text(row, 7), effort: text(row, 8), runs: 0, completed: 0, interrupted: 0, failed: 0, user_msgs: 0, msgs: 0, items: 0, tool_items: 0, files_changed: 0, lines_added: 0, lines_removed: 0, subagent: if rel == "subagent" { 1 } else { 0 }, parent: text(row, 12), branch: branch, sessions: [], work_ms: 0, tokens_in: 0, tokens_out: 0, tokens_cached: 0, deleted: int(row, 13), worktree: worktree.copy() })
+        roots.insert(id.copy(), root)
+        order.push(id)
+    }
+    try clear_source(db, ["thread", "run", "tool"], src.copy())
+    try db.begin()
+    let run_ins = try db.prepare(String("INSERT INTO run VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"))
+    for row in try t3.query(String(RUNS)) {
+        let id = text(row, 0)
+        let status = text(row, 1)
+        let started = iso_ms(text(row, 3))
+        let ended = iso_ms(text(row, 4))
+        if let th = mut threads.find(id.copy()) {
+            th.runs += 1
+            if status == "completed" {
+                th.completed += 1
+            } else if status == "interrupted" or status == "cancelled" {
+                th.interrupted += 1
+            } else if status == "failed" {
+                th.failed += 1
+            }
+            if ended > started and started > 0 {
+                th.work_ms += ended - started
+            }
+        }
+        try run_ins.bind_all([Value.Text(src.copy()), Value.Text(machine.copy()), Value.Text(id), Value.Int(started), Value.Int(ended), Value.Text(status), Value.Text(text(row, 5)), Value.Text(text(row, 6)), Value.Int(0), Value.Int(0), Value.Int(0)])
+        _ = try run_ins.run()
+    }
+    run_ins.finish()
+    for row in try t3.query(String(TURNS)) {
+        if let th = mut threads.find(text(row, 0)) {
+            th.tokens_in += int(row, 5)
+            th.tokens_out += int(row, 6)
+            th.tokens_cached += int(row, 7)
+        }
+    }
+    for row in try t3.query(String("SELECT thread_id, role, count(*) FROM orchestration_v2_projection_messages GROUP BY 1, 2")) {
+        if let th = mut threads.find(text(row, 0)) {
+            th.msgs += int(row, 2)
+            if text(row, 1) == "user" {
+                th.user_msgs += int(row, 2)
+            }
+        }
+    }
+    for row in try t3.query(String("SELECT thread_id, count(*) FROM orchestration_v2_projection_turn_items GROUP BY 1")) {
+        if let th = mut threads.find(text(row, 0)) {
+            th.items = int(row, 1)
+        }
+    }
+    for row in try t3.query(String("SELECT thread_id, COALESCE(json_extract(payload_json, '$.nativeThreadRef.nativeId'), '') FROM orchestration_v2_projection_provider_threads WHERE thread_id IS NOT NULL")) {
+        let sid = text(row, 1)
+        if sid.is_empty() or sid.starts_with("pending") {
+            continue
+        }
+        if let th = mut threads.find(text(row, 0)) {
+            th.sessions.push(sid)
+        }
+    }
+    let tool_ins = try db.prepare(String("INSERT INTO tool VALUES (?, ?, ?, ?, ?, ?, ?, ?)"))
+    var ntools: i64 = 0
+    for row in try t3.query(String(ITEMS)) {
+        let id = text(row, 0)
+        let kind = text(row, 1)
+        let name = tool_name(kind.copy(), text(row, 2))
+        var file = text(row, 4)
+        var project = String()
+        if let th = mut threads.find(id.copy()) {
+            th.tool_items += 1
+            project = th.project.copy()
+            if kind == "file_change" {
+                th.files_changed += 1
+                let (a, d) = diff_lines(text(row, 6))
+                th.lines_added += a
+                th.lines_removed += d
+            }
+            var root = String()
+            if let rt = roots.find(id.copy()) {
+                root = rt.copy()
+            }
+            file = short_path(file.copy(), th.worktree.copy(), root, project.copy(), t.words.copy())
+        } else {
+            file = String()
+        }
+        try tool_ins.bind_all([Value.Text(src.copy()), Value.Text(machine.copy()), Value.Int(iso_ms(text(row, 5))), Value.Text(id), Value.Text(text(row, 3)), Value.Text(name), Value.Text(file), Value.Text(project)])
+        _ = try tool_ins.run()
+        ntools += 1
+    }
+    tool_ins.finish()
+    let th_ins = try db.prepare(String("INSERT INTO thread VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"))
+    var first: i64 = 0
+    var last: i64 = 0
+    for id in order {
+        if let th = threads.find(id.copy()) {
+            try th_ins.bind_all([Value.Text(src.copy()), Value.Text(machine.copy()), Value.Text(th.thread.copy()), Value.Text(th.project.copy()), Value.Text(th.title.copy()), Value.Int(th.created), Value.Int(th.updated), Value.Text(th.provider.copy()), Value.Text(th.model.copy()), Value.Text(th.effort.copy()), Value.Int(th.runs), Value.Int(th.completed), Value.Int(th.interrupted), Value.Int(th.failed), Value.Int(th.user_msgs), Value.Int(th.msgs), Value.Int(th.items), Value.Int(th.tool_items), Value.Int(th.files_changed), Value.Int(th.lines_added), Value.Int(th.lines_removed), Value.Int(th.subagent), Value.Text(th.parent.copy()), Value.Text(th.branch.copy()), Value.Text(th.sessions.join(",")), Value.Int(th.work_ms), Value.Int(th.tokens_in), Value.Int(th.tokens_out), Value.Int(th.tokens_cached), Value.Int(th.deleted), Value.Text(th.worktree.copy())])
+            _ = try th_ins.run()
+            if th.created > 0 and (first == 0 or th.created < first) {
+                first = th.created
+            }
+            if th.updated > last {
+                last = th.updated
+            }
+        }
+    }
+    th_ins.finish()
+    try db.commit()
+    try t3.close()
+    try set_source(db, src, t.label.copy(), i64.wrap(order.len()), first, last, String("ok"), "{ntools} tool calls", now_ms())
+}

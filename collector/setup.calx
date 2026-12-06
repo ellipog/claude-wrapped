@@ -1,0 +1,163 @@
+// `wrapped setup`: looks for Claude data on this machine and writes wrapped.toml. It finds
+// Claude Code's logs (and any extra profiles, ~/.claude-*), T3 Code, a claude.ai export in
+// Downloads, a Windows disk mounted here or WSL's view of Windows, and GitHub through gh. It only
+// reads. Machines it can't see (a laptop, a server) are added by hand or with an export; see
+// AGENTS.md.
+import std.env.{variable}
+import std.fs.{exists, is_dir, list, read_link, write_text}
+import std.process.{Command}
+import config.{home}
+
+pub struct Found {
+    pub kind: String
+    pub machine: String
+    pub label: String
+    pub path: String
+    pub work: bool
+}
+
+fn names(dir: String) -> List<String> {
+    return match list(dir) { ok(l) => l, err(_) => List<String>() }
+}
+
+fn host_name() -> String {
+    let h = match Command.new(String("hostname")).read() { ok(s) => s, err(_) => String("this") }
+    var out = String()
+    for r in h.trim().to_lower_root().runes() {
+        let c = "{r}"
+        if (c >= "a" and c <= "z") or (c >= "0" and c <= "9") or c == "-" {
+            out.push_str(c)
+        }
+    }
+    if out.is_empty() {
+        return String("this")
+    }
+    return out
+}
+
+fn time_zone() -> String {
+    if let tz = variable(String("TZ")) {
+        if tz.contains("/") {
+            return tz.trim_prefix(":").copy()
+        }
+    }
+    if let l = (match read_link(String("/etc/localtime")) { ok(x) => x, err(_) => none }) {
+        if let i = l.target.find("zoneinfo/") {
+            return l.target[i + 9..].copy()
+        }
+    }
+    if let t = (match Command.new(String("timedatectl")).args(["show", "-p", "Timezone", "--value"]).read() { ok(s) => some(s), err(_) => none }) {
+        if t.contains("/") {
+            return t.trim().copy()
+        }
+    }
+    return String("UTC")
+}
+
+// Claude Code's projects folders under one home folder: ~/.claude and profiles such as ~/.claude-work.
+fn claude_dirs(h: String, machine: String, label: String, out: mut List<Found>) {
+    for n in names(h.copy()) {
+        if n == ".claude" or n.starts_with(".claude-") {
+            let p = "{h}/{n}/projects"
+            if is_dir(p.copy()) {
+                let profile = n.trim_prefix(".claude").trim_prefix("-").copy()
+                let lbl = if profile.is_empty() { label.copy() } else { "{label} ({profile})" }
+                let m = if profile.is_empty() { machine.copy() } else { "{machine}-{profile}" }
+                out.push(Found { kind: "claude-code", machine: m, label: lbl, path: p, work: false })
+            }
+        }
+    }
+    let codex = "{h}/.codex/sessions"
+    if is_dir(codex.copy()) {
+        out.push(Found { kind: "codex", machine: machine.copy(), label: label.copy(), path: codex, work: false })
+    }
+    let t3 = "{h}/.t3/userdata"
+    if exists("{t3}/statev2.sqlite") or (is_dir(t3.copy()) and has_scan(t3.copy())) {
+        out.push(Found { kind: "t3", machine: machine.copy(), label: label.copy(), path: t3, work: false })
+    }
+}
+
+fn has_scan(dir: String) -> bool {
+    for n in names(dir) {
+        if n.starts_with("usage-scan-cache-v") {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn detect() -> (String, List<Found>, bool) {
+    let h = home()
+    let machine = host_name()
+    var found: List<Found> = []
+    if let cfg = variable(String("CLAUDE_CONFIG_DIR")) {
+        if is_dir("{cfg}/projects") {
+            found.push(Found { kind: "claude-code", machine: machine.copy(), label: machine.copy(), path: "{cfg}/projects", work: false })
+        }
+    }
+    claude_dirs(h.copy(), machine.copy(), machine.copy(), mut found)
+    // A Windows disk mounted on Linux, or WSL's /mnt/c: each user folder there is the "windows" machine.
+    var roots: List<String> = []
+    for base in ["/run/media", "/media", "/mnt"] {
+        for a in names(String(base)) {
+            let p1 = "{base}/{a}"
+            if is_dir("{p1}/Users") {
+                roots.push("{p1}/Users")
+            }
+            for b in names(p1.copy()) {
+                if is_dir("{p1}/{b}/Users") {
+                    roots.push("{p1}/{b}/Users")
+                }
+            }
+        }
+    }
+    for r in roots {
+        for u in names(r.copy()) {
+            if u == "Public" or u == "Default" or u == "Default User" or u == "All Users" {
+                continue
+            }
+            claude_dirs("{r}/{u}", String("windows"), String("Windows"), mut found)
+        }
+    }
+    // A claude.ai export in Downloads: the newest data-*.zip, or a loose conversations.json.
+    let dl = "{h}/Downloads"
+    var best = String()
+    for n in names(dl.copy()) {
+        if (n.starts_with("data-") and n.ends_with(".zip")) or n == "conversations.json" {
+            if n > best {
+                best = n.copy()
+            }
+        }
+    }
+    if not best.is_empty() {
+        found.push(Found { kind: "claude-ai", machine: String("claude.ai"), label: String("claude.ai"), path: "{dl}/{best}", work: false })
+    }
+    let gh = match Command.new(String("gh")).args(["auth", "status"]).output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    }
+    return (time_zone(), found, gh)
+}
+
+fn tilde(p: String) -> String {
+    let h = home()
+    if p.starts_with("{h}/") {
+        return "~/{p[h.len() + 1..]}"
+    }
+    return p.copy()
+}
+
+pub fn write_config(path: String, tz: String, year: i64, found: List<Found>, gh: bool) ! Error {
+    var t = String()
+    t.push_str("# Claude Wrapped: where your data is. `wrapped setup` wrote this; edit it freely.\n")
+    t.push_str("# Every option is in wrapped.example.toml. Run `wrapped refresh` after changing it.\n\n")
+    t.push_str("tz = \"{tz}\"\nyear = {year}\n")
+    t.push_str("# Words that mark a path, project or title as work: counted, shown only as \"Work\".\nwork = []\n")
+    t.push_str("# What your Claude plans cost a month, for the value card (0 leaves it out).\nplan_usd_per_month = 0\n")
+    for f in found {
+        t.push_str("\n[[source]]\nkind = \"{f.kind}\"\nmachine = \"{f.machine}\"\nlabel = \"{f.label}\"\npath = \"{tilde(f.path.copy())}\"\n")
+    }
+    t.push_str("\n# Another machine over SSH (read-only there; needs key login):\n# [[source]]\n# kind = \"claude-code\"\n# machine = \"server\"\n# ssh = \"me@server\"\n# path = \"~/.claude/projects\"\n")
+    t.push_str("\n[github]\nenabled = {gh}\n# owners = [\"me\", \"my-org\"]   # empty: your own repos\n")
+    try write_text(path, t)
+}

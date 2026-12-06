@@ -1,0 +1,33 @@
+# Real data never leaves this machine: the store, raw pulls, exports and anything built from them.
+/data
+/exports/
+/wrapped.toml
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.jsonl
+!/sample/*.jsonl
+wrapped.json
+!/sample/wrapped.sample.json
+claude-export-*
+*.zip
+*.tar.gz
+.env
+*.key
+
+# Build output and tooling
+/build/
+.calx/
+node_modules/
+/tools/screens/node_modules/
+.DS_Store
+
+# Sound renders: tools/sound/render.calx makes all of them. Only a few signature sounds are kept.
+/docs/sound/*.wav
+!/docs/sound/intro.wav
+!/docs/sound/type.wav
+!/docs/sound/reveal.wav
+!/docs/sound/outro.wav
+!/docs/sound/right.wav
+!/docs/sound/wrong.wav

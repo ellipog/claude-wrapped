@@ -1,0 +1,213 @@
+// Corrections applied after matching:
+//
+// - Umbrella folders. A folder that holds other repos (games/engine and games/editor, each its
+//   own GitHub repo) runs sessions that really belong to those repos. Each session or thread goes to the
+//   repo whose files its tool calls touched most; one with no file calls goes to the repo that got
+//   the most commits within two hours of it, and failing that to the repo most of the folder's
+//   work went to.
+// - Overrides from data/overrides.json (git-ignored): thread titles and project names to show
+//   differently, {"titles": {"old": "new"}, "projects": {"old": "new"}}.
+import std.fs.{read_text, exists}
+import std.json.{Json, parse}
+import std.sqlite.{Database, Value}
+
+pub struct Overrides {
+    pub titles: Map<String, String>
+    pub projects: Map<String, String>
+}
+
+fn string_map(j: Json) -> Map<String, String> {
+    var m = Map<String, String>()
+    for k in j.keys() {
+        if let v = j.get(k.copy()) {
+            if let s = v.as_str() {
+                m.insert(k.copy(), s)
+            }
+        }
+    }
+    return m
+}
+
+pub fn load_overrides(path: String) -> Overrides {
+    var o = Overrides { titles: Map<String, String>(), projects: Map<String, String>() }
+    if not exists(path.copy()) {
+        return o
+    }
+    let text = match read_text(path.copy()) {
+        ok(t) => t ?? String(),
+        err(_) => return o,
+    }
+    let j = match parse(text) {
+        ok(v) => v,
+        err(_) => {
+            eprintln("  {path} isn't JSON; ignoring it")
+            return o
+        },
+    }
+    o.titles = string_map(j.get(String("titles")) ?? Json.Null)
+    o.projects = string_map(j.get(String("projects")) ?? Json.Null)
+    return o
+}
+
+struct Commit {
+    ts: i64
+    repo: String     // short name, lower case
+}
+
+pub struct Umbrellas {
+    pub by_key: Map<String, String>       // session id or thread id -> the repo it belongs to
+    pub folders: Map<String, String>      // umbrella folder (lower case) -> its main repo
+    pub repos: Map<String, bool>          // known repo names, lower case
+    pairs: Map<String, bool>              // "folder|repo" seen in file paths
+    commits: List<Commit>
+}
+
+fn bump(m: mut Map<String, i64>, k: own String) {
+    if let v = mut m.find(k.copy()) {
+        v += 1
+    } else {
+        m.insert(k, 1)
+    }
+}
+
+fn best(counts: Map<String, i64>, prefix: String) -> String {
+    var b = String()
+    var n: i64 = 0
+    for (k, v) in counts {
+        if k.starts_with(prefix.copy()) and v > n {
+            n = v
+            b = k[prefix.len()..].copy()
+        }
+    }
+    return b
+}
+
+// The repo under an umbrella folder a short path points at: "games/engine/src/x" -> "engine".
+fn sub_repo(file: String, repos: Map<String, bool>) -> (String, String)? {
+    let parts = file.split("/")
+    if parts.len() < 3 {
+        return none
+    }
+    let top = parts[0].to_lower_root()
+    let sub = parts[1].to_lower_root()
+    if top == sub or repos.contains(top.copy()) or not repos.contains(sub.copy()) {
+        return none
+    }
+    return some((top, sub))
+}
+
+pub fn find_umbrellas(db: Database, from_ms: i64) -> Umbrellas ! Error {
+    var repos = Map<String, bool>()
+    var commits: List<Commit> = []
+    for row in try db.query(String("SELECT repo, ts FROM gh_commit WHERE ts >= ? ORDER BY ts"), [Value.Int(from_ms)]) {
+        let parts = (row[0].as_text() ?? String()).split("/")
+        let short = parts[parts.len() - 1].to_lower_root()
+        repos.insert(short.copy(), true)
+        commits.push(Commit { ts: row[1].as_int() ?? 0, repo: short })
+    }
+    // Votes per session or thread, as "key|repo" -> calls, and per folder, as "folder|repo".
+    var votes = Map<String, i64>()
+    var folder_votes = Map<String, i64>()
+    var keys = Map<String, bool>()
+    for row in try db.query(String("SELECT session, file FROM tool WHERE file != ''")) {
+        let key = row[0].as_text() ?? String()
+        let file = row[1].as_text() ?? String()
+        if let (top, sub) = sub_repo(file, repos) {
+            bump(mut votes, "{key}|{sub}")
+            bump(mut folder_votes, "{top}|{sub}")
+            keys.insert(key, true)
+        }
+    }
+    var by_key = Map<String, String>()
+    for (k, _) in keys {
+        let r = best(votes, "{k}|")
+        if not r.is_empty() {
+            by_key.insert(k.copy(), r)
+        }
+    }
+    // A T3 thread's tool calls are keyed by the thread: pass its repo on to its Claude Code sessions.
+    for row in try db.query(String("SELECT thread, sessions FROM thread WHERE sessions != ''")) {
+        let th = row[0].as_text() ?? String()
+        var repo = String()
+        if let r = by_key.find(th) {
+            repo = r.copy()
+        }
+        if repo.is_empty() {
+            continue
+        }
+        for s in (row[1].as_text() ?? String()).split(",") {
+            if not by_key.contains(s.copy()) {
+                by_key.insert(s.copy(), repo.copy())
+            }
+        }
+    }
+    var folders = Map<String, String>()
+    var tops = Map<String, bool>()
+    for (k, _) in folder_votes {
+        if let (top, _) = k.split_once("|") {
+            tops.insert(top, true)
+        }
+    }
+    for (t, _) in tops {
+        folders.insert(t.copy(), best(folder_votes, "{t}|"))
+    }
+    var pairs = Map<String, bool>()
+    for (k, _) in folder_votes {
+        pairs.insert(k.copy(), true)
+    }
+    return Umbrellas { by_key: by_key, folders: folders, repos: repos, pairs: pairs, commits: commits }
+}
+
+// The repo of the umbrella folder's sub-repos with the most commits within two hours of `ts`.
+fn nearby_repo(u: Umbrellas, folder: String, ts: i64) -> String {
+    var counts = Map<String, i64>()
+    let window: i64 = 2 * 3600000
+    for c in u.commits {
+        if c.ts >= ts - window and c.ts <= ts + window {
+            bump(mut counts, c.repo.copy())
+        }
+    }
+    // Only repos that live in this folder count.
+    var b = String()
+    var n: i64 = 0
+    for (r, v) in counts {
+        if v > n and u.pairs.contains("{folder}|{r}") {
+            n = v
+            b = r.copy()
+        }
+    }
+    return b
+}
+
+// The project a request or thread really belongs to.
+pub fn resolve(u: Umbrellas, project: String, key: String, ts: i64, canon: Map<String, String>) -> String {
+    let low = project.to_lower_root()
+    let main = u.folders.find(low.copy()) else {
+        return project.copy()
+    }
+    var repo = String()
+    if let r = u.by_key.find(key.copy()) {
+        repo = r.copy()
+    }
+    if repo.is_empty() {
+        repo = nearby_repo(u, low.copy(), ts)
+    }
+    if repo.is_empty() {
+        repo = main.copy()
+    }
+    if let c = canon.find(repo.copy()) {
+        return c.copy()
+    }
+    return repo
+}
+
+// "games/engine/src/x" -> "engine/src/x".
+pub fn short_path(u: Umbrellas, file: String) -> String {
+    if let (top, sub) = sub_repo(file.copy(), u.repos) {
+        if u.folders.contains(top) {
+            let parts = file.split("/")
+            return "{sub}/{parts[2..].join("/")}"
+        }
+    }
+    return file.copy()
+}

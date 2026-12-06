@@ -1,0 +1,144 @@
+// Screenshots of the story and the dashboard from the sample data, made with headless Chromium.
+//
+//   calx serve . --port 8787          from the repo root, in another terminal
+//   calx tools/screens/shoot.calx     from the repo root; writes docs/screenshots/
+//
+// Chromium won't open a window narrower than 500 px, so each shot loads the page through
+// tools/screens/frame.html, in an iframe of the wanted size, and is cropped to that size here.
+import std.env.{args}
+import std.fs.{make_dir_all, write, temp_dir, remove_dir_all}
+import std.process.{Command}
+import std.image.{Image}
+import std.bytes.{from_base64}
+import std.url.{encode}
+
+// The cards of the sample story, in order. A card that the data leaves out drops its number.
+fn card_ids() -> List<String> {
+    return [
+        String("intro"), String("tokens"), String("requests"), String("model"), String("effort"), String("week"),
+        String("night"), String("day"), String("streak"), String("projects"), String("tools"), String("files"),
+        String("records"), String("units"), String("cache"), String("value"), String("speed"), String("limits"),
+        String("github"), String("months"), String("firsts"), String("type"), String("share"), String("door"),
+    ]
+}
+
+fn pad2(n: usize) -> String {
+    if n < 10 {
+        return "0{n}"
+    }
+    return "{n}"
+}
+
+fn frame_url(base: String, w: u32, h: String, app: String) -> String {
+    let u = encode(app, safe: "")
+    return "{base}/tools/screens/frame.html?w={w}&h={h}&u={u}"
+}
+
+fn chromium(win_w: u32, win_h: u32) -> Command {
+    return Command.new(String("chromium")).args([
+        String("--headless"), String("--no-sandbox"), String("--hide-scrollbars"), String("--enable-unsafe-swiftshader"),
+        String("--virtual-time-budget=6000"), "--window-size={win_w},{win_h}",
+    ]).timeout(120000)
+}
+
+fn window_width(w: u32) -> u32 {
+    if w < 500 {
+        return 500
+    }
+    return w
+}
+
+// One screenshot of `app` (a path on the server) in a w by h viewport, saved at `scale` pixels per CSS px.
+fn shot(base: String, tmp: String, out: String, w: u32, h: u32, scale: u32, app: String) ! Error {
+    let raw = "{tmp}/raw.png"
+    let run = try chromium(window_width(w), h).args(["--force-device-scale-factor={scale}", "--screenshot={raw}", frame_url(base.copy(), w, "{h}", app.copy())]).output()
+    if not run.status.success() {
+        fail "chromium failed on {app}"
+    }
+    let im = try Image.open(raw.copy())
+    try im.crop(0, 0, usize(w * scale), usize(h * scale)).save(out.copy())
+    println("  {out}")
+}
+
+// The page's DOM after it has loaded, as text.
+fn dump(base: String, w: u32, h: String, app: String) -> String ! Error {
+    let run = try chromium(window_width(w), 844).args([String("--dump-dom"), frame_url(base.copy(), w, h.copy(), app.copy())]).output()
+    return String.from_utf8(run.stdout.copy()) ?? String()
+}
+
+// The value of data-NAME="..." on the frame's <html>.
+fn attribute(dom: String, name: str) -> String? {
+    let key = "data-{name}=\""
+    if let at = dom.find(key) {
+        let rest = dom[at + key.len()..]
+        if let end = rest.find("\"") {
+            return some(rest[..end].copy())
+        }
+    }
+    return none
+}
+
+// The whole page, however tall: ask for its height first, then open a window that tall.
+fn full_page(base: String, tmp: String, out: String, w: u32, scale: u32, app: String) ! Error {
+    let dom = try dump(base.copy(), w, String("full"), app.copy())
+    let h = u32.parse(attribute(dom, "h") ?? String()) ?? 0
+    if h == 0 {
+        fail "no page height for {app}"
+    }
+    try shot(base.copy(), tmp.copy(), out.copy(), w, h, scale, app.copy())
+}
+
+// The share card as the page exports it: the PNG behind "Save image", not a picture of the screen.
+fn share_card(base: String, out: String) ! Error {
+    let dom = try dump(base.copy(), 500, String("844"), String("/web/?sample&still&export=void#card=share"))
+    let url = attribute(dom, "export") ?? String()
+    let comma = url.find(",") ?? 0
+    let bytes = from_base64(url[comma + 1..]) ?? List<u8>()
+    if bytes.is_empty() {
+        fail "the page gave no share card"
+    }
+    try write(out.copy(), bytes)
+    println("  {out}")
+}
+
+fn main() ! Error {
+    let a = args()
+    var base = String("http://127.0.0.1:8787")
+    if a.len() > 0 {
+        base = a[0].copy()
+    }
+    let dir = String("docs/screenshots")
+    try make_dir_all(dir.copy())
+    let tmp = try temp_dir()
+
+    println("phone, 390 x 844")
+    let ids = card_ids()
+    for (i, id) in ids.enumerate() {
+        try shot(base.copy(), tmp.copy(), "{dir}/phone-{pad2(i + 1)}-{id}.png", 390, 844, 2, "/web/?sample&still#card={id}")
+    }
+    // The three cards that end on a flat ground, before their reveal.
+    try shot(base.copy(), tmp.copy(), "{dir}/phone-04-model-guess.png", 390, 844, 2, String("/web/?sample&still&phase=a#card=model"))
+    try shot(base.copy(), tmp.copy(), "{dir}/phone-16-value-towers.png", 390, 844, 2, String("/web/?sample&still&phase=a#card=value"))
+    try shot(base.copy(), tmp.copy(), "{dir}/phone-22-type-traits.png", 390, 844, 2, String("/web/?sample&still&phase=a#card=type"))
+    try shot(base.copy(), tmp.copy(), "{dir}/phone-share.png", 390, 844, 2, String("/web/?sample&still#card=share"))
+
+    println("small phone, 360 x 740")
+    for id in ["intro", "week", "projects", "type", "share"] {
+        try shot(base.copy(), tmp.copy(), "{dir}/small-{id}.png", 360, 740, 2, "/web/?sample&still#card={id}")
+    }
+
+    println("desktop, 1440 x 900")
+    try shot(base.copy(), tmp.copy(), "{dir}/desktop-story.png", 1440, 900, 1, String("/web/?sample&still#card=tokens"))
+    try shot(base.copy(), tmp.copy(), "{dir}/desktop-story-projects.png", 1440, 900, 1, String("/web/?sample&still#card=projects"))
+    try shot(base.copy(), tmp.copy(), "{dir}/desktop-story-type.png", 1440, 900, 1, String("/web/?sample&still#card=type"))
+    try shot(base.copy(), tmp.copy(), "{dir}/desktop-dashboard-top.png", 1440, 900, 1, String("/web/?sample&still#/dashboard"))
+
+    println("dashboard, whole page")
+    try full_page(base.copy(), tmp.copy(), "{dir}/phone-dashboard.png", 390, 2, String("/web/?sample&still#/dashboard"))
+    try full_page(base.copy(), tmp.copy(), "{dir}/desktop-dashboard.png", 1440, 1, String("/web/?sample&still#/dashboard"))
+
+    println("share card export")
+    try share_card(base.copy(), "{dir}/share-card.png")
+
+    try remove_dir_all(tmp)
+}

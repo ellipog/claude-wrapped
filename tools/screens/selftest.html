@@ -1,0 +1,171 @@
+<!doctype html>
+<!-- Drives the app in an iframe the way a person would (taps, holds, swipes, keys) and writes
+     what happened into the page, for a headless run:
+       chromium --headless --dump-dom --virtual-time-budget=120000 \
+         'http://127.0.0.1:8787/tools/screens/selftest.html' | grep -o '<pre id="out">.*</pre>'
+     ?app=/web/%3Fsample picks the page under test. -->
+<meta charset="utf-8">
+<title>selftest</title>
+<style>html, body { margin: 0; background: #000; color: #ccc; font: 12px monospace; } iframe { border: 0; display: block; }</style>
+<iframe id="f" width="390" height="844"></iframe>
+<pre id="out"></pre>
+<script>
+const q = new URLSearchParams(location.search);
+const app = q.get('app') || '/web/?sample';
+const f = document.getElementById('f');
+const results = [];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const doc = () => f.contentDocument;
+const win = () => f.contentWindow;
+const $ = (s) => doc().querySelector(s);
+const count = () => ($('.chrome__count') || {}).textContent || '';
+const check = (name, pass, detail = '') => results.push({ name, pass: !!pass, detail: String(detail) });
+
+async function load(url) {
+  f.src = 'about:blank';
+  await sleep(50);
+  f.src = url;
+  for (let i = 0; i < 200; i++) { await sleep(50); if (doc() && doc().documentElement.dataset.ready === '1') return true; }
+  return false;
+}
+function pointer(type, x, y, kind = 'touch') {
+  const el = doc().elementFromPoint(x, y);
+  el.dispatchEvent(new (win().PointerEvent)(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 7, pointerType: kind, button: 0, isPrimary: true }));
+  return el;
+}
+async function tap(x, y) { pointer('pointerdown', x, y); await sleep(40); pointer('pointerup', x, y); await sleep(700); }
+function key(k) { win().dispatchEvent(new (win().KeyboardEvent)('keydown', { key: k, bubbles: true, cancelable: true })); }
+const seg = (i) => doc().querySelectorAll('.progress b')[i].style.transform;
+
+async function run() {
+  check('loads', await load(app), app);
+  const total = doc().querySelectorAll('.progress i').length;
+  check('starts on the first card', count().startsWith('01/'), count());
+  check('webgl field', win().document.getElementById('bg').width > 10, `${win().document.getElementById('bg').width} cells wide`);
+
+  await tap(300, 500);
+  check('tap right goes forward', count().startsWith('02/'), count());
+  await tap(40, 500);
+  check('tap left goes back', count().startsWith('01/'), count());
+  key('ArrowRight'); await sleep(700); key('ArrowRight'); await sleep(700);
+  check('right arrow twice', count().startsWith('03/'), count());
+  key('ArrowLeft'); await sleep(700);
+  check('left arrow', count().startsWith('02/'), count());
+
+  pointer('pointerdown', 300, 500); await sleep(30); pointer('pointerup', 110, 505); await sleep(700);
+  check('swipe left goes forward', count().startsWith('03/'), count());
+  pointer('pointerdown', 100, 500); await sleep(30); pointer('pointerup', 290, 505); await sleep(700);
+  check('swipe right goes back', count().startsWith('02/'), count());
+
+  // Hold: the clock stops and letting go doesn't navigate.
+  pointer('pointerdown', 300, 500); await sleep(400);
+  const held = $('.story').classList.contains('is-held'), a = seg(1);
+  await sleep(600);
+  const b = seg(1);
+  pointer('pointerup', 300, 500); await sleep(300);
+  check('hold pauses', held && a === b, `held=${held} ${a} -> ${b}`);
+  check('releasing a hold does not navigate', count().startsWith('02/'), count());
+  const c1 = seg(1); await sleep(500); const c2 = seg(1);
+  check('progress runs again after the hold', c1 !== c2, `${c1} -> ${c2}`);
+
+  key(' '); await sleep(100);
+  const p1 = seg(1); await sleep(500); const p2 = seg(1);
+  check('space pauses', $('.story').classList.contains('is-paused') && p1 === p2, `${p1} -> ${p2}`);
+  key(' '); await sleep(100);
+  check('space resumes', !$('.story').classList.contains('is-paused'));
+
+  // Auto-advance from the intro.
+  key('Home'); await sleep(800);
+  check('home replays', count().startsWith('01/'), count());
+  await sleep(6500);
+  check('auto-advance', count().startsWith('02/'), count());
+
+  // Buttons in the header don't navigate.
+  const before = count();
+  $('[data-act="pause"]').click(); await sleep(100);
+  check('pause button', $('.story').classList.contains('is-paused') && count() === before);
+  $('[data-act="pause"]').click();
+  $('[data-act="sound"]').click(); await sleep(100);
+  check('sound toggle turns on', $('[data-act="sound"]').getAttribute('aria-pressed') === 'true');
+  $('[data-act="sound"]').click();
+  check('sound toggle turns off', $('[data-act="sound"]').getAttribute('aria-pressed') === 'false');
+
+  // The guess on the model card.
+  const rail = [...doc().querySelectorAll('.rail--index button')];
+  const idx = (title) => rail.findIndex((x) => x.textContent === title);
+  if (idx('Top model') >= 0) {
+    rail[idx('Top model')].click(); await sleep(900);
+    // The guess is only offered when there are three models to choose from.
+    const chip = $('.chip');
+    if (chip) { chip.click(); await sleep(900); check('guess reveals the model', $('.card').classList.contains('is-b') && $('.stage').classList.contains('is-light')); }
+    else { await sleep(2500); check('model reveals without a guess', $('.card').classList.contains('is-b')); }
+  }
+  if (idx('Share') >= 0) {
+    rail[idx('Share')].click(); await sleep(1200);
+    const canvas = $('.sharecard canvas');
+    check('share card canvas is 1080 x 1920', canvas && canvas.width === 1080 && canvas.height === 1920);
+    const one = canvas.toDataURL().length;
+    doc().querySelectorAll('[data-way]')[1].click(); await sleep(500);
+    const two = canvas.toDataURL().length;
+    check('colourway redraws the card', one !== two, `${one} -> ${two}`);
+    let saved = null;
+    const realClick = win().HTMLAnchorElement.prototype.click;
+    win().HTMLAnchorElement.prototype.click = function () { saved = { name: this.download, href: this.href }; };
+    $('.save [data-kind="png"]').click(); await sleep(900);
+    win().HTMLAnchorElement.prototype.click = realClick;
+    check('Picture on the share card makes a PNG download', saved && /\.png$/.test(saved.name) && saved.href.startsWith('blob:'), saved ? saved.name : 'none');
+    const n = count();
+    await sleep(3000);
+    check('share card waits for a tap', count() === n, count());
+  }
+
+  rail[rail.length - 1].click(); await sleep(900);
+  check('last card is the door', count() === `${String(total).padStart(2, '0')}/${String(total).padStart(2, '0')}`, count());
+  await tap(300, 300);
+  check('tapping past the end stays put', count().startsWith(String(total).padStart(2, '0')), count());
+  $('[data-go="dashboard"]').click(); await sleep(600);
+  check('door opens the dashboard', win().location.hash.startsWith('#/dashboard') && !!$('.dash .panel'), win().location.hash);
+  const panels = doc().querySelectorAll('.panel').length;
+  check('dashboard has panels', panels > 0, `${panels} panels`);
+
+  const day = $('.daily .mark');
+  if (day) {
+    day.scrollIntoView({ block: 'center' }); await sleep(100);
+    const r = day.getBoundingClientRect();
+    pointer('pointermove', r.left + 2, r.top + r.height - 4, 'mouse'); await sleep(100);
+    check('chart tooltip', !$('#tip').hidden && $('#tip').textContent.length > 4, $('#tip').textContent);
+    const html = $('.daily').innerHTML;
+    doc().querySelectorAll('[data-metric]')[2].click(); await sleep(100);
+    check('measure switch redraws the chart', $('.daily').innerHTML !== html);
+  }
+  const n = $('.n[data-full]');
+  if (n) {
+    n.scrollIntoView({ block: 'center' }); await sleep(100);
+    const r = n.getBoundingClientRect();
+    pointer('pointermove', r.left + 3, r.top + 3, 'mouse'); await sleep(100);
+    check('full number on hover', !$('#tip').hidden && $('#tip').textContent === n.dataset.full, `${n.textContent} -> ${$('#tip').textContent}`);
+    pointer('pointermove', 5, 5, 'mouse'); await sleep(50);
+    pointer('pointerdown', r.left + 3, r.top + 3, 'touch'); await sleep(500);
+    check('full number on long press', !$('#tip').hidden && $('#tip').textContent === n.dataset.full, $('#tip').textContent);
+  }
+  const row = $('.rows details');
+  if (row) { row.querySelector('summary').click(); await sleep(50); check('a row opens to its fields', row.open && !!row.querySelector('.kv dd')); }
+
+  $('.banner .btn').click(); await sleep(900);
+  check('play the story returns to card 1', !$('.story').hidden && count().startsWith('01/'), count());
+  key('Escape'); await sleep(500);
+  check('escape opens the dashboard', win().location.hash.startsWith('#/dashboard'));
+
+  const errors = win().__errors || [];
+  check('no page errors', errors.length === 0, errors.join(' | '));
+}
+
+f.addEventListener('load', () => {
+  try { win().__errors = win().__errors || []; win().addEventListener('error', (e) => win().__errors.push(e.message)); win().addEventListener('unhandledrejection', (e) => win().__errors.push(String(e.reason))); } catch {}
+});
+run().catch((e) => check('harness', false, e && e.stack || e)).finally(() => {
+  const failed = results.filter((r) => !r.pass);
+  document.getElementById('out').textContent = JSON.stringify({ passed: results.length - failed.length, failed: failed.length, results }, null, 1);
+  document.documentElement.dataset.done = '1';
+});
+</script>

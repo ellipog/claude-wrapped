@@ -1,0 +1,168 @@
+// GitHub, through the gh CLI: your commits on each repo's default branch this year (with lines
+// added and removed), in your own repos or the owners wrapped.toml lists, and your pull requests. Forks are left
+// out. Nothing in a commit says Claude wrote it, so commits are linked to threads later by branch
+// and time.
+import std.process.{Command, output_all}
+import std.json.{Json, parse}
+import std.sqlite.{Database, Value}
+import store.{set_source, mark_source}
+import util.{iso_ms, str_at, int_at, now_ms, parse_or_null}
+
+
+const HISTORY: str = #"
+query($owner: String!, $name: String!, $author: ID!, $size: Int!, $since: GitTimestamp!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { target { ... on Commit {
+      history(first: $size, after: $endCursor, since: $since, author: {id: $author}) {
+        pageInfo { hasNextPage endCursor }
+        nodes { oid committedDate additions deletions changedFilesIfAvailable messageHeadline }
+      }
+    } } }
+  }
+}
+"#
+
+const PRS: str = #"
+query($q: String!, $endCursor: String) {
+  search(query: $q, type: ISSUE, first: 100, after: $endCursor) {
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest {
+      number title state createdAt mergedAt closedAt headRefName additions deletions
+      repository { nameWithOwner }
+    } }
+  }
+}
+"#
+
+fn gh(args: List<String>) -> Json? {
+    let out = match Command.new(String("gh")).args(args).timeout(300000).output() {
+        ok(o) => o,
+        err(_) => return none,
+    }
+    if not out.status.success() {
+        let msg = String.from_utf8(out.stderr.copy()) ?? String()
+        eprintln("  gh: {msg.trim()}")
+        return none
+    }
+    let text = String.from_utf8(out.stdout.copy()) ?? String()
+    return match parse(text) {
+        ok(v) => some(v),
+        err(_) => none,
+    }
+}
+
+fn history_args(repo: String, author: String, size: i32, since: String) -> List<String> {
+    let (owner, name) = repo.split_once("/") ?? (String(), String())
+    return ["api", "graphql", "--paginate", "--slurp", "-f", "query={HISTORY}", "-F", "owner={owner}", "-F", "name={name}", "-F", "author={author}", "-F", "size={size}", "-F", "since={since}T00:00:00Z"]
+}
+
+pub fn extract_github(db: Database, owners_conf: List<String>, year: i64) ! Error {
+    let since = "{year}-01-01"
+    let viewer = match gh(["api", "graphql", "-f", "query=\{viewer\{id login\}\}"]) {
+        some(v) => v,
+        none => {
+            try mark_source(db, String("github"), String("GitHub"), String("error"), String("gh isn't signed in or can't reach GitHub"))
+            return
+        },
+    }
+    let author = str_at(viewer, "/data/viewer/id")
+    let login = str_at(viewer, "/data/viewer/login")
+    var owners = owners_conf.copy()
+    if owners.is_empty() {
+        owners.push(login.copy())
+    }
+    var repos: List<String> = []
+    for owner in owners {
+        let list = gh(["repo", "list", owner.copy(), "--limit", "1000", "--json", "nameWithOwner,pushedAt,isFork"]) ?? Json.Null
+        var i: usize = 0
+        while i < list.len() {
+            let r = list.at(i) ?? Json.Null
+            i += 1
+            let pushed = str_at(r, "/pushedAt")
+            let fork = (r.get(String("isFork")) ?? Json.Null).as_bool() ?? false
+            if not fork and pushed >= since {
+                repos.push(str_at(r, "/nameWithOwner"))
+            }
+        }
+    }
+    _ = try db.execute(String("DELETE FROM gh_commit"))
+    _ = try db.execute(String("DELETE FROM gh_pr"))
+    try db.begin()
+    let ins = try db.prepare(String("INSERT INTO gh_commit VALUES (?, ?, ?, ?, ?, ?, ?, ?)"))
+    var commits: i64 = 0
+    var first: i64 = 0
+    var last: i64 = 0
+    // Six repos at a time; GitHub sometimes answers a big history with a 502, so failures are
+    // tried again one by one.
+    var cmds: List<Command> = []
+    for repo in repos {
+        cmds.push(Command.new(String("gh")).args(history_args(repo.copy(), author.copy(), 100, since.copy())).timeout(300000))
+    }
+    let outs = try output_all(cmds, 6)
+    var failed_repos: List<String> = []
+    for k in 0usize..repos.len() {
+        let repo = repos[k].copy()
+        var pages = Json.Null
+        if outs[k].status.success() {
+            pages = parse_or_null(String.from_utf8(outs[k].stdout.copy()) ?? String())
+        }
+        var tries = 0
+        while pages.is_null() and tries < 3 {
+            tries += 1
+            // Smaller pages each time: a big repo's 100 commits with line counts can time out.
+            pages = gh(history_args(repo.copy(), author.copy(), if tries == 1 { 40 } else { 15 }, since.copy())) ?? Json.Null
+        }
+        if pages.is_null() {
+            failed_repos.push(repo.copy())
+            continue
+        }
+        var p: usize = 0
+        while p < pages.len() {
+            let page = pages.at(p) ?? Json.Null
+            p += 1
+            let nodes = page.pointer(String("/data/repository/defaultBranchRef/target/history/nodes")) ?? Json.Null
+            var i: usize = 0
+            while i < nodes.len() {
+                let c = nodes.at(i) ?? Json.Null
+                i += 1
+                let ts = iso_ms(str_at(c, "/committedDate"))
+                try ins.bind_all([Value.Text(repo.copy()), Value.Text(str_at(c, "/oid")), Value.Int(ts), Value.Int(int_at(c, "/additions")), Value.Int(int_at(c, "/deletions")), Value.Int(int_at(c, "/changedFilesIfAvailable")), Value.Text(str_at(c, "/messageHeadline")), Value.Text(login.copy())])
+                _ = try ins.run()
+                commits += 1
+                if first == 0 or ts < first {
+                    first = ts
+                }
+                if ts > last {
+                    last = ts
+                }
+            }
+        }
+    }
+    ins.finish()
+    let pr_ins = try db.prepare(String("INSERT INTO gh_pr VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"))
+    var prs: i64 = 0
+    for owner in owners {
+        let pages = gh(["api", "graphql", "--paginate", "--slurp", "-f", "query={PRS}", "-F", if owner == login { "q=is:pr author:{login} user:{owner} created:>={since}" } else { "q=is:pr author:{login} org:{owner} created:>={since}" }]) ?? Json.Null
+        var p: usize = 0
+        while p < pages.len() {
+            let page = pages.at(p) ?? Json.Null
+            p += 1
+            let nodes = page.pointer(String("/data/search/nodes")) ?? Json.Null
+            var i: usize = 0
+            while i < nodes.len() {
+                let n = nodes.at(i) ?? Json.Null
+                i += 1
+                let repo = str_at(n, "/repository/nameWithOwner")
+                if repo.is_empty() {
+                    continue
+                }
+                try pr_ins.bind_all([Value.Text(repo), Value.Int(int_at(n, "/number")), Value.Int(iso_ms(str_at(n, "/createdAt"))), Value.Int(iso_ms(str_at(n, "/mergedAt"))), Value.Int(iso_ms(str_at(n, "/closedAt"))), Value.Text(str_at(n, "/headRefName")), Value.Int(int_at(n, "/additions")), Value.Int(int_at(n, "/deletions")), Value.Text(str_at(n, "/title")), Value.Text(str_at(n, "/state"))])
+                _ = try pr_ins.run()
+                prs += 1
+            }
+        }
+    }
+    pr_ins.finish()
+    try db.commit()
+    try set_source(db, String("github"), String("GitHub"), commits, first, last, String("ok"), if failed_repos.is_empty() { "{repos.len()} repos, {prs} pull requests" } else { "{repos.len()} repos, {prs} pull requests, failed: {failed_repos.join(", ")}" }, now_ms())
+}

@@ -1,0 +1,1332 @@
+// Counts the year: reads the store, matches the requests (events.calx) and writes wrapped.json
+// in the shape of contract.calx.
+import std.fs.{read_text, write_text, exists}
+import std.json.{Json, parse}
+import std.sqlite.{Database, Value}
+import std.time.{DateTime, TimeZone, Timestamp}
+import contract.{Wrapped, Meta, Source, Matching, MatchSource, Totals, Cost, ModelUsd, CostKinds, DayUsd, ModelStat, EffortStat, Daily, Span, NightOwl, EarlyBird, Time, BusiestDay, ThreadRecord, RequestRecord, TurnRecord, HourRecord, Records, Cache, ModelSpeed, Speed, StatusCount, DayCount, Failures, ClosestCall, Limits, Project, AppStat, MachineStat, ToolStat, FileStat, ProjectThreads, Threads, RepoStat, CommitDay, FirstCommit, Github, Month, First, Comparison, Trait, Share}
+import personality.{personality_for}
+import events.{Ev, load}
+import refine.{load_overrides, find_umbrellas, resolve, short_path}
+import util.{zone, local, day_key, iso_local, now_ms, f, round2, pct, model_label, model_family, percentile, f64_at, full_int}
+
+
+// ---------- counting helpers ----------
+
+fn inc(m: mut Map<String, i64>, k: own String, v: i64) {
+    if let x = mut m.find(k.copy()) {
+        x += v
+    } else {
+        m.insert(k, v)
+    }
+}
+
+fn incf(m: mut Map<String, f64>, k: own String, v: f64) {
+    if let x = mut m.find(k.copy()) {
+        x += v
+    } else {
+        m.insert(k, v)
+    }
+}
+
+fn geti(m: Map<String, i64>, k: String) -> i64 {
+    if let v = m.find(k) {
+        return v
+    }
+    return 0
+}
+
+fn getf(m: Map<String, f64>, k: String) -> f64 {
+    if let v = m.find(k) {
+        return v
+    }
+    return 0.0
+}
+
+// The keys of a count map, most first, ties by name.
+fn ranked(m: Map<String, i64>) -> List<(String, i64)> {
+    var out: List<(String, i64)> = []
+    for (k, v) in m {
+        out.push((k.copy(), v))
+    }
+    out.sort()
+    out.sort_by(|a, b| b.1.cmp(a.1))
+    return out
+}
+
+fn text(row: List<Value>, i: usize) -> String {
+    return row[i].as_text() ?? String()
+}
+
+fn int(row: List<Value>, i: usize) -> i64 {
+    return row[i].as_int() ?? 0
+}
+
+// ---------- prices ----------
+
+struct Rate {
+    input: f64
+    output: f64
+    cread: f64
+    cwrite: f64
+    cwrite_1h: f64
+}
+
+fn fallback_rate(model: String) -> Rate {
+    // List prices per token, from T3's model price table as of December 2026.
+    let fam = model_family(model.copy())
+    if model.contains("fable") {
+        return Rate { input: 0.000008, output: 0.00004, cread: 0.0000002, cwrite: 0.00001, cwrite_1h: 0.000016 }
+    }
+    if model.contains("opus-5-5") {
+        return Rate { input: 0.000004, output: 0.00002, cread: 0.0000002, cwrite: 0.000005, cwrite_1h: 0.000008 }
+    }
+    if fam == "opus" {
+        return Rate { input: 0.000005, output: 0.000025, cread: 0.0000005, cwrite: 0.00000625, cwrite_1h: 0.00001 }
+    }
+    if model.contains("sonnet-5") {
+        return Rate { input: 0.000002, output: 0.00001, cread: 0.0000001, cwrite: 0.0000025, cwrite_1h: 0.000004 }
+    }
+    if fam == "sonnet" {
+        return Rate { input: 0.000003, output: 0.000015, cread: 0.0000003, cwrite: 0.00000375, cwrite_1h: 0.000006 }
+    }
+    if model.contains("haiku-5") {
+        return Rate { input: 0.0000001, output: 0.0000005, cread: 0.00000001, cwrite: 0.000000125, cwrite_1h: 0.0000002 }
+    }
+    if model.starts_with("claude") {
+        return Rate { input: 0.000001, output: 0.000005, cread: 0.0000001, cwrite: 0.00000125, cwrite_1h: 0.000002 }
+    }
+    // Another vendor with no price in the table: counted at zero rather than at a guess.
+    return Rate { input: 0.0, output: 0.0, cread: 0.0, cwrite: 0.0, cwrite_1h: 0.0 }
+}
+
+// Prices from T3's copy of LiteLLM's table (usage-model-rates.json), falling back to the list above.
+fn load_rates(models: List<String>, paths: List<String>) -> Map<String, Rate> {
+    var rates = Map<String, Rate>()
+    var doc = Json.Null
+    for p in paths {
+        if doc.is_null() and exists(p.copy()) {
+            if let t = (match read_text(p.copy()) { ok(x) => x, err(_) => none }) {
+                if let j = (match parse(t) { ok(v) => some(v), err(_) => none }) {
+                    // T3 wraps LiteLLM's table in "document"; LiteLLM's own file is the table itself.
+                    doc = j.get(String("document")) ?? j
+                }
+            }
+        }
+    }
+    for m in models {
+        var r = fallback_rate(m.copy())
+        if let e = doc.get(m.copy()) {
+            let inp = f64_at(e, String("/input_cost_per_token"))
+            if inp > 0.0 {
+                r = Rate { input: inp, output: f64_at(e, String("/output_cost_per_token")), cread: f64_at(e, String("/cache_read_input_token_cost")), cwrite: f64_at(e, String("/cache_creation_input_token_cost")), cwrite_1h: f64_at(e, String("/cache_creation_input_token_cost_above_1hr")) }
+                if r.cwrite_1h <= 0.0 {
+                    r.cwrite_1h = r.cwrite * 1.6
+                }
+            }
+        }
+        rates.insert(m.copy(), r)
+    }
+    return rates
+}
+
+struct Costed {
+    total: f64
+    input: f64
+    output: f64
+    cread: f64
+    cwrite: f64
+    saved: f64     // what the cache reads would have cost as plain input, less what they cost
+}
+
+fn cost_of(e: Ev, r: Rate) -> Costed {
+    if e.cost > 0.0 {
+        // The source knew the price: count it as output, the biggest part of a bill.
+        return Costed { total: e.cost, input: 0.0, output: e.cost, cread: 0.0, cwrite: 0.0, saved: f(e.cread) * (r.input - r.cread) }
+    }
+    var w1 = e.cwrite_1h
+    if w1 > e.cwrite {
+        w1 = e.cwrite
+    }
+    let w5 = e.cwrite - w1
+    let ci = f(e.input) * r.input
+    let co = f(e.output) * r.output
+    let cr = f(e.cread) * r.cread
+    let cw = f(w5) * r.cwrite + f(w1) * r.cwrite_1h
+    return Costed { total: ci + co + cr + cw, input: ci, output: co, cread: cr, cwrite: cw, saved: f(e.cread) * (r.input - r.cread) }
+}
+
+fn plan_price(tier: String) -> f64 {
+    if tier.contains("max_20x") {
+        return 200.0
+    }
+    if tier.contains("max_5x") or tier.contains("max") {
+        return 100.0
+    }
+    if tier.contains("pro") {
+        return 20.0
+    }
+    return 0.0
+}
+
+// ---------- time helpers ----------
+
+fn hhmm(z: TimeZone, ms: i64) -> String {
+    return local(z, ms).format("%H:%M")
+}
+
+fn date_of(key: String) -> DateTime {
+    return DateTime.parse(key, String("%Y-%m-%d")) ?? DateTime.new(2026, 1, 1)!
+}
+
+fn next_day(key: String) -> String {
+    return date_of(key).add_days(1).format("%Y-%m-%d")
+}
+
+// The longest run of consecutive days in a sorted list of day keys, and the run ending last.
+fn streaks(days: List<String>) -> (Span, Span) {
+    var best = Span { days: 0, from: String(), to: String() }
+    var cur = Span { days: 0, from: String(), to: String() }
+    for d in days {
+        if cur.days > 0 and next_day(cur.to.copy()) == d {
+            cur.days += 1
+            cur.to = d.copy()
+        } else {
+            cur = Span { days: 1, from: d.copy(), to: d.copy() }
+        }
+        if cur.days > best.days {
+            best = cur.copy()
+        }
+    }
+    return (best, cur)
+}
+
+fn month_label(m: String) -> String {
+    let names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let n = i64.parse(m[5..7].copy()) ?? 1
+    return String(names[usize.wrap(n - 1)])
+}
+
+fn clamp01(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0
+    }
+    if x > 1.0 {
+        return 1.0
+    }
+    return x
+}
+
+fn machine_label(m: String, labels: Map<String, String>) -> String {
+    if let l = labels.find(m.copy()) {
+        return l.copy()
+    }
+    if m.is_empty() {
+        return String("Unknown")
+    }
+    return m.copy()
+}
+
+fn tool_group(name: String) -> String {
+    if name.starts_with("mcp__") {
+        let rest = name[5..].copy()
+        if let (server, _) = rest.split_once("__") {
+            return "mcp:{server}"
+        }
+        return "mcp:{rest}"
+    }
+    if name == "Task" {
+        return String("Agent")
+    }
+    if name.is_empty() {
+        return String("other")
+    }
+    return name.copy()
+}
+
+struct ThreadInfo {
+    thread: String
+    project: String
+    title: String
+    created: i64
+    updated: i64
+    runs: i64
+    msgs: i64
+    user_msgs: i64
+    work_ms: i64
+    tokens: i64
+    subagent: i64
+    branch: String
+    sessions: List<String>
+    tool_items: i64
+    last_status: String
+    lines_added: i64
+}
+
+struct RunInfo {
+    thread: String
+    started: i64
+    ended: i64
+    status: String
+}
+
+struct Commit {
+    repo: String
+    ts: i64
+    added: i64
+    deleted: i64
+    subject: String
+}
+
+pub struct BuildOpts {
+    pub tz: String
+    pub year: i64
+    pub labels: Map<String, String>    // machine -> how it's shown
+    pub rate_files: List<String>       // usage-model-rates.json files to price models from
+    pub plan_usd_per_month: f64
+}
+
+pub fn build(db: Database, out: String, opts: BuildOpts) ! Error {
+    let z = zone(opts.tz.copy())
+    let y = i32.wrap(opts.year)
+    let jan1 = DateTime.new(y, 1, 1) ?? DateTime.new(2026, 1, 1)!
+    let next_jan1 = DateTime.new(y + 1, 1, 1) ?? DateTime.new(2027, 1, 1)!
+    let year_from = z.timestamp(jan1).unix_ms
+    let year_to = z.timestamp(next_jan1).unix_ms
+    let loaded = try load(db, year_from, year_to)
+    var evs = loaded.events.copy()
+    // GitHub counts from the day the first request was made, so it covers the same days.
+    var gh_from = year_from
+    if not evs.is_empty() {
+        let d0 = local(z, evs[0].ts)
+        gh_from = (DateTime.new(d0.year, d0.month, d0.day) ?? d0).timestamp(z.offset(Timestamp { unix_ms: evs[0].ts })).unix_ms
+    }
+    // Umbrella folders split into their repos, and the renames in data/overrides.json (refine.calx).
+    let ov = load_overrides(String("data/overrides.json"))
+    let um = try find_umbrellas(db, gh_from)
+    for e in mut evs {
+        if not e.project.is_empty() {
+            e.project = resolve(um, e.project.copy(), e.session.copy(), e.ts, loaded.canon)
+            if let p = ov.projects.find(e.project.copy()) {
+                e.project = p.copy()
+            }
+        }
+    }
+    println("  {evs.len()} requests ({loaded.proxy_matched} of {loaded.proxy_events} proxy events matched to a log)")
+
+    // ----- threads, runs, sessions, tools, commits -----
+    var threads: List<ThreadInfo> = []
+    var thread_by_session = Map<String, usize>()
+    for row in try db.query(String("SELECT thread, project, title, created, updated, runs, msgs, user_msgs, work_ms, tokens_in + tokens_out, subagent, branch, sessions, tool_items, lines_added FROM thread WHERE deleted = 0 AND created >= ? AND created < ? ORDER BY created"), [Value.Int(year_from), Value.Int(year_to)]) {
+        let sess = text(row, 12)
+        var list: List<String> = []
+        if not sess.is_empty() {
+            for s in sess.split(",") {
+                list.push(s.copy())
+            }
+        }
+        for s in list {
+            thread_by_session.insert(s.copy(), threads.len())
+        }
+        var tproj = text(row, 1)
+        if let c = loaded.canon.find(tproj.to_lower_root()) {
+            tproj = c.copy()
+        }
+        tproj = resolve(um, tproj.copy(), text(row, 0), int(row, 3), loaded.canon)
+        if let p = ov.projects.find(tproj.copy()) {
+            tproj = p.copy()
+        }
+        var title = text(row, 2)
+        if let t = ov.titles.find(title.copy()) {
+            title = t.copy()
+        }
+        threads.push(ThreadInfo { thread: text(row, 0), project: tproj, title: title, created: int(row, 3), updated: int(row, 4), runs: int(row, 5), msgs: int(row, 6), user_msgs: int(row, 7), work_ms: int(row, 8), tokens: int(row, 9), subagent: int(row, 10), branch: text(row, 11), sessions: list, tool_items: int(row, 13), last_status: String(), lines_added: int(row, 14) })
+    }
+    var thread_index = Map<String, usize>()
+    for i in 0usize..threads.len() {
+        thread_index.insert(threads[i].thread.copy(), i)
+    }
+    var runs: List<RunInfo> = []
+    for row in try db.query(String("SELECT thread, started, ended, status FROM run ORDER BY started")) {
+        let r = RunInfo { thread: text(row, 0), started: int(row, 1), ended: int(row, 2), status: text(row, 3) }
+        if let i = thread_index.find(r.thread.copy()) {
+            threads[i].last_status = r.status.copy()
+        }
+        runs.push(r)
+    }
+    var cc_sessions: i64 = 0
+    var cc_side: i64 = 0
+    var user_turns: i64 = 0
+    var first_session: i64 = 0
+    for row in try db.query(String("SELECT app, user_turns, sidechain, first FROM session WHERE first >= ? AND first < ?"), [Value.Int(year_from), Value.Int(year_to)]) {
+        if int(row, 2) == 1 {
+            cc_side += 1
+            continue
+        }
+        cc_sessions += 1
+        if text(row, 0) != "T3 Code" {
+            user_turns += int(row, 1)
+        }
+        let fs = int(row, 3)
+        if first_session == 0 or fs < first_session {
+            first_session = fs
+        }
+    }
+    // Tool calls, each once: Claude Code's log names them exactly; T3's items fill in the rest.
+    var tool_counts = Map<String, i64>()
+    var file_edits = Map<String, i64>()
+    var tool_seen = Map<String, bool>()
+    var tools_by_thread = Map<String, List<i64>>()
+    var tool_total: i64 = 0
+    for row in try db.query(String("SELECT tool_id, name, file, session, ts, src FROM tool WHERE ts >= ? AND ts < ? ORDER BY CASE WHEN src LIKE 'cc:%' THEN 0 ELSE 1 END"), [Value.Int(year_from), Value.Int(year_to)]) {
+        let id = text(row, 0)
+        let src = text(row, 5)
+        if src.starts_with("t3:") {
+            // T3 items: per thread times, for the busiest single turn.
+            if let lst = mut tools_by_thread.find(text(row, 3)) {
+                lst.push(int(row, 4))
+            } else {
+                tools_by_thread.insert(text(row, 3), [int(row, 4)])
+            }
+        }
+        if not id.is_empty() {
+            if tool_seen.contains(id.copy()) {
+                continue
+            }
+            tool_seen.insert(id, true)
+        }
+        let name = text(row, 1)
+        tool_total += 1
+        inc(mut tool_counts, tool_group(name.copy()), 1)
+        let file = short_path(um, text(row, 2))
+        if not file.is_empty() and (name == "Edit" or name == "Write" or name == "MultiEdit" or name == "NotebookEdit") {
+            inc(mut file_edits, file, 1)
+        }
+    }
+    var commits: List<Commit> = []
+    for row in try db.query(String("SELECT repo, ts, added, deleted, subject FROM gh_commit WHERE ts >= ? AND ts < ? ORDER BY ts"), [Value.Int(gh_from), Value.Int(year_to)]) {
+        commits.push(Commit { repo: text(row, 0), ts: int(row, 1), added: int(row, 2), deleted: int(row, 3), subject: text(row, 4) })
+    }
+    var prs_opened: i64 = 0
+    var prs_merged: i64 = 0
+    var pr_branches = Map<String, String>()     // head branch -> repo
+    for row in try db.query(String("SELECT repo, created, merged, head FROM gh_pr WHERE created >= ? AND created < ?"), [Value.Int(gh_from), Value.Int(year_to)]) {
+        prs_opened += 1
+        if int(row, 2) > 0 {
+            prs_merged += 1
+        }
+        pr_branches.insert(text(row, 3), text(row, 0))
+    }
+
+    // ----- the requests -----
+    var models_set: List<String> = []
+    var model_seen = Map<String, bool>()
+    for e in evs {
+        if not model_seen.contains(e.model.copy()) {
+            model_seen.insert(e.model.copy(), true)
+            models_set.push(e.model.copy())
+        }
+    }
+    let rates = load_rates(models_set, opts.rate_files.copy())
+    var requests: i64 = 0
+    var t_input: i64 = 0
+    var t_output: i64 = 0
+    var t_reason: i64 = 0
+    var t_cread: i64 = 0
+    var t_cwrite: i64 = 0
+    var failures: i64 = 0
+    var usd_total = 0.0
+    var usd_in = 0.0
+    var usd_out = 0.0
+    var usd_cr = 0.0
+    var usd_cw = 0.0
+    var usd_saved = 0.0
+    var day_req = Map<String, i64>()
+    var day_tok = Map<String, i64>()
+    var day_usd = Map<String, f64>()
+    var day_fail = Map<String, i64>()
+    var hour_req = Map<String, i64>()          // "YYYY-MM-DD HH"
+    var hour_sessions = Map<String, i64>()     // "YYYY-MM-DD HH|session" -> 1
+    var heat: List<List<i64>> = []
+    for _ in 0..7 {
+        var r: List<i64> = []
+        for _ in 0..24 {
+            r.push(0)
+        }
+        heat.push(r)
+    }
+    var m_req = Map<String, i64>()
+    var m_tok = Map<String, i64>()
+    var m_out = Map<String, i64>()
+    var m_usd = Map<String, f64>()
+    var m_first = Map<String, i64>()
+    var eff = Map<String, i64>()
+    var p_req = Map<String, i64>()
+    var p_tok = Map<String, i64>()
+    var p_usd = Map<String, f64>()
+    var p_first = Map<String, i64>()
+    var p_last = Map<String, i64>()
+    var p_model = Map<String, i64>()          // "project|model"
+    var app_req = Map<String, i64>()
+    var mach_req = Map<String, i64>()
+    var mon_req = Map<String, i64>()
+    var mon_tok = Map<String, i64>()
+    var mon_usd = Map<String, f64>()
+    var mon_proj = Map<String, i64>()         // "month|project"
+    var mon_model = Map<String, i64>()        // "month|model"
+    var day_proj = Map<String, i64>()         // "day|project"
+    var sess_usd = Map<String, f64>()
+    var status_counts = Map<String, i64>()
+    var lat: List<i64> = []
+    var ttft: List<i64> = []
+    var tps: List<i64> = []
+    var m_lat = Map<String, List<i64>>()
+    var m_ttft = Map<String, List<i64>>()
+    var m_tps = Map<String, List<i64>>()
+    var slowest: i64 = 0
+    var late: i64 = 0
+    var latest_min: i64 = -1       // minutes past 18:00 of the latest request before 06:00
+    var latest_ms: i64 = 0
+    var earliest_min: i64 = 100000
+    var earliest_ms: i64 = 0
+    var big = Ev { ts: 0, src: String(), machine: String(), model: String(), effort: String(), input: 0, output: 0, reasoning: 0, cread: 0, cwrite: 0, cwrite_1h: 0, latency: 0, ttft: 0, failed: 0, status: 0, account: String(), auth: String(), app: String(), project: String(), session: String(), tools: 0, sidechain: 0, matched: false, cost: 0.0 }
+    var longest = big.copy()
+    var attributed: i64 = 0
+    var latency_ms_total: i64 = 0
+    var tools_on_requests: i64 = 0
+    var first_ts: i64 = 0
+    var firsts_model = Map<String, i64>()
+    var first_million: i64 = 0
+    // Milestones: when the running totals crossed round numbers.
+    let tok_marks: List<i64> = [1_000_000_000, 10_000_000_000, 25_000_000_000, 50_000_000_000, 100_000_000_000, 250_000_000_000]
+    let req_marks: List<i64> = [100_000, 250_000, 500_000, 1_000_000]
+    var tok_hits: List<(i64, i64, String)> = []
+    var req_hits: List<(i64, i64, String)> = []
+    var tok_i: usize = 0
+    var req_i: usize = 0
+    var cum_tok: i64 = 0
+    var cum_req: i64 = 0
+    var machine_first = Map<String, i64>()
+    for e in evs {
+        requests += 1
+        if first_ts == 0 {
+            first_ts = e.ts
+        }
+        let d = local(z, e.ts)
+        let day = d.format("%Y-%m-%d")
+        let mon = day[..7].copy()
+        let hourkey = "{day} {d.hour:02}"
+        if e.failed != 0 {
+            failures += 1
+            inc(mut day_fail, day.copy(), 1)
+            inc(mut status_counts, "{e.status}", 1)
+            continue
+        }
+        let tok = e.input + e.output + e.cread + e.cwrite
+        let rate = rates.find(e.model.copy()) else {
+            continue
+        }
+        let c = cost_of(e, rate)
+        t_input += e.input
+        t_output += e.output
+        t_reason += e.reasoning
+        t_cread += e.cread
+        t_cwrite += e.cwrite
+        usd_total += c.total
+        usd_in += c.input
+        usd_out += c.output
+        usd_cr += c.cread
+        usd_cw += c.cwrite
+        usd_saved += c.saved
+        inc(mut day_req, day.copy(), 1)
+        inc(mut day_tok, day.copy(), tok)
+        incf(mut day_usd, day.copy(), c.total)
+        inc(mut hour_req, hourkey.copy(), 1)
+        if not e.session.is_empty() {
+            hour_sessions.insert("{hourkey}|{e.session}", 1)
+        }
+        let wd = d.weekday()
+        heat[usize.wrap(i64(wd))][usize.wrap(i64(d.hour))] += 1
+        if d.hour >= 22 or d.hour < 5 {
+            late += 1
+        }
+        if d.hour < 6 {
+            let mins = i64(d.hour) * 60 + i64(d.minute)
+            if mins > latest_min {
+                latest_min = mins
+                latest_ms = e.ts
+            }
+        } else if d.hour < 12 {
+            let mins = i64(d.hour) * 60 + i64(d.minute)
+            if mins < earliest_min {
+                earliest_min = mins
+                earliest_ms = e.ts
+            }
+        }
+        inc(mut m_req, e.model.copy(), 1)
+        inc(mut m_tok, e.model.copy(), tok)
+        inc(mut m_out, e.model.copy(), e.output)
+        incf(mut m_usd, e.model.copy(), c.total)
+        if not m_first.contains(e.model.copy()) {
+            m_first.insert(e.model.copy(), e.ts)
+        }
+        inc(mut eff, if e.effort.is_empty() { String("default") } else { e.effort.copy() }, 1)
+        var proj = e.project.copy()
+        if proj.is_empty() {
+            proj = String("Unattributed")
+        } else {
+            attributed += 1
+        }
+        inc(mut p_req, proj.copy(), 1)
+        inc(mut p_tok, proj.copy(), tok)
+        incf(mut p_usd, proj.copy(), c.total)
+        if not p_first.contains(proj.copy()) {
+            p_first.insert(proj.copy(), e.ts)
+        }
+        if let pl = mut p_last.find(proj.copy()) {
+            pl = e.ts
+        } else {
+            p_last.insert(proj.copy(), e.ts)
+        }
+        inc(mut p_model, "{proj}|{e.model}", 1)
+        inc(mut app_req, if e.app.is_empty() { String("Unattributed") } else { e.app.copy() }, 1)
+        inc(mut mach_req, e.machine.copy(), 1)
+        inc(mut mon_req, mon.copy(), 1)
+        inc(mut mon_tok, mon.copy(), tok)
+        incf(mut mon_usd, mon.copy(), c.total)
+        inc(mut mon_proj, "{mon}|{proj}", 1)
+        inc(mut mon_model, "{mon}|{e.model}", 1)
+        inc(mut day_proj, "{day}|{proj}", 1)
+        if not e.session.is_empty() {
+            incf(mut sess_usd, e.session.copy(), c.total)
+        }
+        tools_on_requests += e.tools
+        if e.latency > 0 {
+            lat.push(e.latency)
+            latency_ms_total += e.latency
+            if e.latency > slowest {
+                slowest = e.latency
+            }
+            if let l = mut m_lat.find(e.model.copy()) {
+                l.push(e.latency)
+            } else {
+                m_lat.insert(e.model.copy(), [e.latency])
+            }
+        }
+        if e.ttft > 0 {
+            ttft.push(e.ttft)
+            if let l = mut m_ttft.find(e.model.copy()) {
+                l.push(e.ttft)
+            } else {
+                m_ttft.insert(e.model.copy(), [e.ttft])
+            }
+            if e.latency > e.ttft + 200 and e.output >= 100 {
+                let rate_x10 = e.output * 10000 / (e.latency - e.ttft)
+                tps.push(rate_x10)
+                if let l = mut m_tps.find(e.model.copy()) {
+                    l.push(rate_x10)
+                } else {
+                    m_tps.insert(e.model.copy(), [rate_x10])
+                }
+            }
+        }
+        let context = e.input + e.cread + e.cwrite
+        if context > big.input + big.cread + big.cwrite {
+            big = e.copy()
+        }
+        if context >= 900_000 and first_million == 0 {
+            first_million = e.ts
+        }
+        if e.output > longest.output {
+            longest = e.copy()
+        }
+        cum_tok += tok
+        cum_req += 1
+        while tok_i < tok_marks.len() and cum_tok >= tok_marks[tok_i] {
+            tok_hits.push((tok_marks[tok_i], e.ts, e.project.copy()))
+            tok_i += 1
+        }
+        while req_i < req_marks.len() and cum_req >= req_marks[req_i] {
+            req_hits.push((req_marks[req_i], e.ts, e.project.copy()))
+            req_i += 1
+        }
+        if not machine_first.contains(e.machine.copy()) {
+            machine_first.insert(e.machine.copy(), e.ts)
+        }
+        let fam_key = model_label(e.model.copy())
+        if not firsts_model.contains(fam_key.copy()) {
+            firsts_model.insert(fam_key, e.ts)
+        }
+    }
+    let ok_requests = requests - failures
+    let t_tokens = t_input + t_output + t_cread + t_cwrite
+
+    // ----- days, streaks, months -----
+    var day_keys: List<String> = []
+    for (k, _) in day_req {
+        day_keys.push(k.copy())
+    }
+    day_keys.sort()
+    var period_from = String()
+    var period_to = String()
+    if first_ts > 0 {
+        period_from = day_key(z, first_ts)
+        period_to = day_key(z, now_ms())
+    }
+    var thread_day = Map<String, i64>()
+    for t in threads {
+        if t.subagent == 0 {
+            inc(mut thread_day, day_key(z, t.created), 1)
+        }
+    }
+    var commit_day = Map<String, i64>()
+    for c in commits {
+        inc(mut commit_day, day_key(z, c.ts), 1)
+    }
+    var daily: List<Daily> = []
+    var days_total: i64 = 0
+    if not period_from.is_empty() {
+        var dk = period_from.copy()
+        while dk <= period_to {
+            daily.push(Daily { date: dk.copy(), requests: geti(day_req, dk.copy()), tokens: geti(day_tok, dk.copy()), usd: round2(getf(day_usd, dk.copy())), threads: geti(thread_day, dk.copy()), commits: geti(commit_day, dk.copy()) })
+            days_total += 1
+            dk = next_day(dk)
+        }
+    }
+    let (streak, cur_streak) = streaks(day_keys.copy())
+    let streak_days = streak.days
+    var current = Span { days: 0, from: String(), to: String() }
+    if cur_streak.to == period_to or next_day(cur_streak.to.copy()) == period_to {
+        current = cur_streak.copy()
+    }
+    var busiest_day = String()
+    var busiest_n: i64 = 0
+    var exp_day = String()
+    var exp_usd = 0.0
+    for d in daily {
+        if d.requests > busiest_n {
+            busiest_n = d.requests
+            busiest_day = d.date.copy()
+        }
+        if d.usd > exp_usd {
+            exp_usd = d.usd
+            exp_day = d.date.copy()
+        }
+    }
+    var busiest_proj = String()
+    var busiest_proj_n: i64 = 0
+    for (k, v) in day_proj {
+        if k.starts_with("{busiest_day}|") and v > busiest_proj_n and not k.ends_with("|Unattributed") {
+            busiest_proj_n = v
+            busiest_proj = k[busiest_day.len() + 1..].copy()
+        }
+    }
+    var busy_hour = String()
+    var busy_hour_n: i64 = 0
+    for (k, v) in hour_req {
+        if v > busy_hour_n {
+            busy_hour_n = v
+            busy_hour = k.copy()
+        }
+    }
+    var hours: List<i64> = []
+    for h in 0usize..24 {
+        var s: i64 = 0
+        for w in 0usize..7 {
+            s += heat[w][h]
+        }
+        hours.push(s)
+    }
+    var weekdays: List<i64> = []
+    for w in 0usize..7 {
+        weekdays.push(heat[w].sum())
+    }
+    var peak_hour: i64 = 0
+    for h in 0usize..24 {
+        if hours[h] > hours[usize.wrap(peak_hour)] {
+            peak_hour = i64.wrap(h)
+        }
+    }
+    var peak_wd: i64 = 0
+    for w in 0usize..7 {
+        if weekdays[w] > weekdays[usize.wrap(peak_wd)] {
+            peak_wd = i64.wrap(w)
+        }
+    }
+    let late_share = if ok_requests > 0 { f(late) / f(ok_requests) } else { 0.0 }
+    let owl_score = i64.saturate(clamp01(late_share / 0.4) * 100.0)
+    var owl_label = String("Daytime")
+    if owl_score >= 70 {
+        owl_label = String("Night owl")
+    } else if owl_score >= 40 {
+        owl_label = String("Evening person")
+    }
+
+    var months: List<Month> = []
+    var mon_keys: List<String> = []
+    for (k, _) in mon_req {
+        mon_keys.push(k.copy())
+    }
+    mon_keys.sort()
+    for m in mon_keys {
+        var tp = String()
+        var tpn: i64 = 0
+        for (k, v) in mon_proj {
+            if k.starts_with("{m}|") and v > tpn and not k.ends_with("|Unattributed") {
+                tpn = v
+                tp = k[m.len() + 1..].copy()
+            }
+        }
+        var tm = String()
+        var tmn: i64 = 0
+        for (k, v) in mon_model {
+            if k.starts_with("{m}|") and v > tmn {
+                tmn = v
+                tm = k[m.len() + 1..].copy()
+            }
+        }
+        var act: i64 = 0
+        var th: i64 = 0
+        var cm: i64 = 0
+        for d in daily {
+            if d.date.starts_with(m.copy()) {
+                if d.requests > 0 {
+                    act += 1
+                }
+                th += d.threads
+                cm += d.commits
+            }
+        }
+        months.push(Month { month: m.copy(), label: month_label(m.copy()), requests: geti(mon_req, m.copy()), tokens: geti(mon_tok, m.copy()), usd: round2(getf(mon_usd, m.copy())), threads: th, commits: cm, top_project: tp, top_model: tm, active_days: act })
+    }
+
+    // ----- models, effort, projects, apps, machines, tools, files -----
+    var models: List<ModelStat> = []
+    var by_model: List<ModelUsd> = []
+    for (m, n) in ranked(m_req) {
+        models.push(ModelStat { model: m.copy(), label: model_label(m.copy()), family: model_family(m.copy()), requests: n, tokens: geti(m_tok, m.copy()), output: geti(m_out, m.copy()), share: pct(n, ok_requests), usd: round2(getf(m_usd, m.copy())), first: iso_local(z, geti(m_first, m.copy())) })
+        by_model.push(ModelUsd { model: m.copy(), usd: round2(getf(m_usd, m.copy())) })
+    }
+    var effort: List<EffortStat> = []
+    var high_effort: i64 = 0
+    for (k, n) in ranked(eff) {
+        if k == "xhigh" or k == "max" or k == "ultrathink" {
+            high_effort += n
+        }
+        effort.push(EffortStat { effort: k.copy(), requests: n, share: pct(n, ok_requests) })
+    }
+    var thread_proj = Map<String, i64>()
+    for t in threads {
+        if t.subagent == 0 {
+            inc(mut thread_proj, t.project.copy(), 1)
+        }
+    }
+    var repo_commits = Map<String, i64>()
+    for c in commits {
+        let short = c.repo.split("/")
+        inc(mut repo_commits, short[short.len() - 1].to_lower_root(), 1)
+    }
+    var projects: List<Project> = []
+    for (p, n) in ranked(p_req) {
+        if p == "Unattributed" {
+            continue    // counted in meta.matching.unattributed_requests
+        }
+        var tm = String()
+        var tmn: i64 = 0
+        for (k, v) in p_model {
+            if k.starts_with("{p}|") and v > tmn {
+                tmn = v
+                tm = k[p.len() + 1..].copy()
+            }
+        }
+        projects.push(Project { name: p.copy(), requests: n, tokens: geti(p_tok, p.copy()), usd: round2(getf(p_usd, p.copy())), threads: geti(thread_proj, p.copy()), share: pct(n, ok_requests), first: iso_local(z, geti(p_first, p.copy())), last: iso_local(z, geti(p_last, p.copy())), top_model: tm, commits: geti(repo_commits, p.to_lower_root()) })
+    }
+    var apps: List<AppStat> = []
+    for (a, n) in ranked(app_req) {
+        apps.push(AppStat { app: a.copy(), requests: n, share: pct(n, ok_requests) })
+    }
+    var machines: List<MachineStat> = []
+    for (m, n) in ranked(mach_req) {
+        machines.push(MachineStat { machine: if m.is_empty() { String("unknown") } else { m.copy() }, label: machine_label(m.copy(), opts.labels), requests: n, share: pct(n, ok_requests) })
+    }
+    var tools: List<ToolStat> = []
+    var top_tool = String()
+    for (t, n) in ranked(tool_counts) {
+        if top_tool.is_empty() {
+            top_tool = t.copy()
+        }
+        if tools.len() < 30 {
+            tools.push(ToolStat { name: t.copy(), calls: n, share: pct(n, tool_total) })
+        }
+    }
+    var files: List<FileStat> = []
+    for (p, n) in ranked(file_edits) {
+        if files.len() < 25 {
+            files.push(FileStat { path: p.copy(), edits: n })
+        }
+    }
+
+    // ----- threads and records -----
+    var top_threads: i64 = 0
+    var completed: i64 = 0
+    var interrupted: i64 = 0
+    var failed_threads: i64 = 0
+    var sub_threads: i64 = 0
+    var turns_list: List<i64> = []
+    var longest_t: usize? = none
+    var priciest_t: usize? = none
+    var priciest_usd = 0.0
+    var thread_usd: List<f64> = []
+    var first_thread: i64 = 0
+    var first_thread_title = String()
+    var first_sub: i64 = 0
+    for i in 0usize..threads.len() {
+        let t = threads[i].copy()
+        var u = 0.0
+        for s in t.sessions {
+            u += getf(sess_usd, s.copy())
+        }
+        thread_usd.push(u)
+        if t.subagent == 1 {
+            sub_threads += 1
+            if first_sub == 0 or t.created < first_sub {
+                first_sub = t.created
+            }
+            continue
+        }
+        top_threads += 1
+        user_turns += t.user_msgs
+        turns_list.push(t.runs)
+        if t.last_status == "completed" {
+            completed += 1
+        } else if t.last_status == "interrupted" or t.last_status == "cancelled" {
+            interrupted += 1
+        } else if t.last_status == "failed" {
+            failed_threads += 1
+        }
+        if first_thread == 0 or t.created < first_thread {
+            first_thread = t.created
+            first_thread_title = t.title.copy()
+        }
+        if let li = longest_t {
+            if t.work_ms > threads[li].work_ms {
+                longest_t = some(i)
+            }
+        } else {
+            longest_t = some(i)
+        }
+        if u > priciest_usd and t.project != "Work" {
+            priciest_usd = u
+            priciest_t = some(i)
+        }
+    }
+    turns_list.sort()
+    let avg_turns = if top_threads > 0 { round2(f(turns_list.sum()) / f(top_threads)) } else { 0.0 }
+    let median_turns = f(percentile(turns_list.copy(), 0.5))
+    var thread_rec = ThreadRecord { title: String(), project: String(), turns: 0, messages: 0, hours: 0.0, tokens: 0, usd: 0.0 }
+    if let li = longest_t {
+        let t = threads[li].copy()
+        thread_rec = ThreadRecord { title: t.title.copy(), project: t.project.copy(), turns: t.runs, messages: t.msgs, hours: round2(f(t.work_ms) / 3600000.0), tokens: t.tokens, usd: round2(thread_usd[li]) }
+    }
+    var pricey_rec = ThreadRecord { title: String(), project: String(), turns: 0, messages: 0, hours: 0.0, tokens: 0, usd: 0.0 }
+    if let pi = priciest_t {
+        let t = threads[pi].copy()
+        pricey_rec = ThreadRecord { title: t.title.copy(), project: t.project.copy(), turns: t.runs, messages: t.msgs, hours: round2(f(t.work_ms) / 3600000.0), tokens: t.tokens, usd: round2(thread_usd[pi]) }
+    }
+    // The longest single turn, and the turn with the most tool calls.
+    var long_turn = TurnRecord { title: String(), project: String(), minutes: 0.0, calls: 0 }
+    var busy_turn = TurnRecord { title: String(), project: String(), minutes: 0.0, calls: 0 }
+    for r in runs {
+        if r.ended <= r.started or r.started < year_from {
+            continue
+        }
+        let i = thread_index.find(r.thread.copy()) else {
+            continue
+        }
+        let t = threads[i].copy()
+        if t.project == "Work" {
+            continue
+        }
+        let mins = f(r.ended - r.started) / 60000.0
+        if mins > long_turn.minutes and mins < 24.0 * 60.0 {
+            long_turn = TurnRecord { title: t.title.copy(), project: t.project.copy(), minutes: round2(mins), calls: 0 }
+        }
+        if let times = tools_by_thread.find(r.thread.copy()) {
+            var n: i64 = 0
+            for ts in times {
+                if ts >= r.started and ts <= r.ended {
+                    n += 1
+                }
+            }
+            if n > busy_turn.calls {
+                busy_turn = TurnRecord { title: t.title.copy(), project: t.project.copy(), minutes: round2(mins), calls: n }
+            }
+        }
+    }
+
+    // ----- speed, failures -----
+    lat.sort()
+    ttft.sort()
+    tps.sort()
+    var speed_models: List<ModelSpeed> = []
+    for m in models {
+        var l = List<i64>()
+        if let x = m_lat.find(m.model.copy()) {
+            l = x.copy()
+        }
+        var tt = List<i64>()
+        if let x = m_ttft.find(m.model.copy()) {
+            tt = x.copy()
+        }
+        var tp = List<i64>()
+        if let x = m_tps.find(m.model.copy()) {
+            tp = x.copy()
+        }
+        if l.len() < 20 {
+            continue
+        }
+        l.sort()
+        tt.sort()
+        tp.sort()
+        speed_models.push(ModelSpeed { model: m.model.copy(), ttft_p50_ms: percentile(tt, 0.5), latency_p50_ms: percentile(l, 0.5), tokens_per_sec_p50: f(percentile(tp, 0.5)) / 10.0 })
+    }
+    var by_status: List<StatusCount> = []
+    for (s, n) in ranked(status_counts) {
+        by_status.push(StatusCount { status: i64.parse(s.copy()) ?? 0, count: n })
+    }
+    var worst = DayCount { date: String(), count: 0 }
+    for (d, n) in day_fail {
+        if n > worst.count {
+            worst = DayCount { date: d.copy(), count: n }
+        }
+    }
+
+    // ----- limits -----
+    var near = Map<String, bool>()
+    var maxed = Map<String, bool>()
+    var max_util = 0.0
+    var closest = ClosestCall { at: String(), window: String(), utilization: 0.0 }
+    var readings: i64 = 0
+    var acct_seen = Map<String, bool>()
+    var first_limit: i64 = 0
+    for row in try db.query(String("SELECT ts, account, win, util, reset, status FROM limit_reading ORDER BY ts")) {
+        readings += 1
+        let u = row[3].as_real() ?? 0.0
+        let episode = "{text(row, 1)}|{text(row, 2)}|{int(row, 4)}"
+        acct_seen.insert(text(row, 1), true)
+        if u >= 0.9 {
+            near.insert(episode.copy(), true)
+        }
+        if u >= 1.0 or text(row, 5) == "rejected" {
+            maxed.insert(episode.copy(), true)
+            if first_limit == 0 {
+                first_limit = int(row, 0)
+            }
+        }
+        if u > max_util {
+            max_util = u
+        }
+        if u > closest.utilization and u < 1.0 {
+            closest = ClosestCall { at: iso_local(z, int(row, 0)), window: text(row, 2), utilization: round2(u) }
+        }
+    }
+    var claimed_resets: i64 = 0
+    var left_resets: i64 = 0
+    var tiers = Map<String, String>()
+    for row in try db.query(String("SELECT account, total, remaining, tier FROM offer")) {
+        claimed_resets += int(row, 1) - int(row, 2)
+        left_resets += int(row, 2)
+        tiers.insert(text(row, 0), text(row, 3))
+    }
+    var plan_monthly = 0.0
+    for (_, tier) in tiers {
+        plan_monthly += plan_price(tier.copy())
+    }
+    if plan_monthly == 0.0 {
+        plan_monthly = opts.plan_usd_per_month
+    }
+    let plan_usd = round2(plan_monthly * f(days_total) / 30.44)
+
+    // ----- GitHub -----
+    var repo_stats = Map<String, i64>()
+    var repo_add = Map<String, i64>()
+    var repo_del = Map<String, i64>()
+    var lines_add: i64 = 0
+    var lines_del: i64 = 0
+    var commit_days: List<String> = []
+    for c in commits {
+        inc(mut repo_stats, c.repo.copy(), 1)
+        inc(mut repo_add, c.repo.copy(), c.added)
+        inc(mut repo_del, c.repo.copy(), c.deleted)
+        lines_add += c.added
+        lines_del += c.deleted
+        commit_days.push(day_key(z, c.ts))
+    }
+    commit_days.sort()
+    var uniq_days: List<String> = []
+    for d in commit_days {
+        if uniq_days.is_empty() or uniq_days[uniq_days.len() - 1] != d {
+            uniq_days.push(d.copy())
+        }
+    }
+    let (commit_streak, _) = streaks(uniq_days)
+    var repos: List<RepoStat> = []
+    for (r, n) in ranked(repo_stats) {
+        repos.push(RepoStat { repo: r.copy(), commits: n, added: geti(repo_add, r.copy()), deleted: geti(repo_del, r.copy()) })
+    }
+    var cbusy = CommitDay { date: String(), commits: 0 }
+    for (d, n) in commit_day {
+        if n > cbusy.commits {
+            cbusy = CommitDay { date: d.copy(), commits: n }
+        }
+    }
+    // A commit belongs to a thread when it lands in the thread's repo while the thread is active
+    // (from its start to an hour after its last update).
+    var linked: i64 = 0
+    var threads_with = Map<String, bool>()
+    for c in commits {
+        let parts = c.repo.split("/")
+        let name = parts[parts.len() - 1].to_lower_root()
+        var hit = false
+        for t in threads {
+            if t.subagent == 1 or t.project.to_lower_root() != name {
+                continue
+            }
+            if c.ts >= t.created and c.ts <= t.updated + 3600000 {
+                threads_with.insert(t.thread.copy(), true)
+                hit = true
+            }
+        }
+        if hit {
+            linked += 1
+        }
+    }
+    var first_commit = FirstCommit { at: String(), repo: String(), subject: String() }
+    if not commits.is_empty() {
+        first_commit = FirstCommit { at: iso_local(z, commits[0].ts), repo: commits[0].repo.copy(), subject: commits[0].subject.copy() }
+    }
+    let threads_with_commits = i64.wrap(threads_with.len())
+
+    // ----- firsts -----
+    // Milestones, ranked: the story card shows the best six in time order, the dashboard all of
+    // them. Each is (rank, unix ms, what, detail); lower rank is better.
+    var cands: List<(i64, i64, String, String)> = []
+    if first_ts > 0 {
+        cands.push((0, first_ts, String("The first request"), first_thread_title.copy()))
+    }
+    for k in 0usize..tok_hits.len() {
+        let (mark, ts, proj) = tok_hits[k].copy()
+        let where_ = if proj.is_empty() { String() } else { ", in {proj}" }
+        // The biggest mark crossed ranks next to the start; 1 billion after it; the rest lower.
+        let rank: i64 = if k == tok_hits.len() - 1 { 1 } else if k == 0 { 2 } else { 8 }
+        cands.push((rank, ts, "{mark / 1_000_000_000} billion tokens", "day {(ts - first_ts) / 86400000 + 1}{where_}"))
+    }
+    if loaded.proxy_start > 0 and loaded.proxy_start < year_to {
+        cands.push((3, loaded.proxy_start, String("The proxy starts counting"), String("every request seen from here")))
+    }
+    // A machine that joined after the first few days: "Laptop joins".
+    for (m, t) in machine_first {
+        if not m.is_empty() and t > first_ts + 3 * 86400000 {
+            cands.push((4, t, "{machine_label(m.copy(), opts.labels)} joins", String("its first request")))
+        }
+    }
+    // The first night with requests in at least seven of the eight hours from 22:00 to 06:00.
+    var allnighter: i64 = 0
+    for d in day_keys {
+        if allnighter > 0 {
+            break
+        }
+        let nd = next_day(d.copy())
+        var lit = 0
+        for (dk, h) in [(d.copy(), 22), (d.copy(), 23), (nd.copy(), 0), (nd.copy(), 1), (nd.copy(), 2), (nd.copy(), 3), (nd.copy(), 4), (nd.copy(), 5)] {
+            if geti(hour_req, "{dk} {h:02}") > 0 {
+                lit += 1
+            }
+        }
+        if lit >= 7 {
+            allnighter = (date_of(nd.copy())).timestamp(z.offset(Timestamp { unix_ms: first_ts })).unix_ms + 5 * 3600000
+        }
+    }
+    if allnighter > 0 {
+        cands.push((5, allnighter, String("First all-nighter"), String("every hour from 22:00 to 06:00")))
+    }
+    var cdays: List<(String, i64)> = []
+    for (d, n) in commit_day {
+        cdays.push((d.copy(), n))
+    }
+    cdays.sort()
+    for (d, n) in cdays {
+        if n >= 100 {
+            cands.push((6, date_of(d.copy()).timestamp(z.offset(Timestamp { unix_ms: first_ts })).unix_ms + 12 * 3600000, String("100 commits in one day"), "{n} that day"))
+            break
+        }
+    }
+    for (label, ts) in firsts_model {
+        if label.starts_with("Fable") {
+            cands.push((7, ts, "Met {label}", String("its first call")))
+        }
+    }
+    for (mark, ts, proj) in req_hits {
+        let where_ = if proj.is_empty() { String() } else { "in {proj}" }
+        cands.push((9, ts, "Request no. {full_int(mark)}", where_))
+    }
+    var births = 0
+    for p in projects {
+        if births >= 3 or p.name == "scratch" or p.name == "Work" or p.name == "home" {
+            continue
+        }
+        births += 1
+        let t = geti(p_first, p.name.copy())
+        if t > 0 {
+            cands.push((10, t, "{p.name} begins", String("its first request")))
+        }
+    }
+    if first_million > 0 {
+        cands.push((11, first_million, String("Context almost full"), String("900K+ tokens in one request")))
+    }
+    if first_limit > 0 {
+        cands.push((12, first_limit, String("First rate limit hit"), String()))
+    }
+    if first_sub > 0 {
+        cands.push((13, first_sub, String("First delegated subagent"), String()))
+    }
+    cands.sort_by(|a, b| a.0.cmp(b.0))
+    var picked: List<(i64, i64, String, String)> = []
+    var rest: List<(i64, i64, String, String)> = []
+    for c in cands {
+        var clash = false
+        for p in picked {
+            let gap = if p.1 > c.1 { p.1 - c.1 } else { c.1 - p.1 }
+            if gap < 3600000 {
+                clash = true
+            }
+        }
+        if picked.len() < 6 and not clash {
+            picked.push(c.copy())
+        } else {
+            rest.push(c.copy())
+        }
+    }
+    picked.sort_by(|a, b| a.1.cmp(b.1))
+    rest.sort_by(|a, b| a.1.cmp(b.1))
+    var firsts: List<First> = []
+    for c in picked {
+        firsts.push(First { what: c.2.copy(), at: iso_local(z, c.1), detail: c.3.copy() })
+    }
+    for c in rest {
+        firsts.push(First { what: c.2.copy(), at: iso_local(z, c.1), detail: c.3.copy() })
+    }
+
+    // ----- personality -----
+    var hour_counts = Map<String, i64>()
+    for (k, _) in hour_sessions {
+        if let (h, _) = k.split_once("|") {
+            inc(mut hour_counts, h, 1)
+        }
+    }
+    var conc_sum: i64 = 0
+    for (_, n) in hour_counts {
+        conc_sum += n
+    }
+    let avg_conc = if hour_counts.len() > 0 { f(conc_sum) / f(i64.wrap(hour_counts.len())) } else { 1.0 }
+    let tool_rate = if ok_requests > 0 { f(tool_total) / f(ok_requests) } else { 0.0 }
+    let high_share = if ok_requests > 0 { f(high_effort) / f(ok_requests) } else { 0.0 }
+    let traits: List<Trait> = [
+        Trait { id: "night", label: "Night owl", score: round2(clamp01(late_share / 0.4)), pole: ["Day", "Night"] },
+        Trait { id: "depth", label: "Deep diver", score: round2(clamp01(0.5 * clamp01(median_turns / 8.0) + 0.5 * clamp01(high_share / 0.5))), pole: ["Quick", "Deep"] },
+        Trait { id: "build", label: "Builder", score: round2(clamp01(tool_rate / 1.2)), pole: ["Talk", "Build"] },
+        Trait { id: "fleet", label: "Fleet commander", score: round2(clamp01((avg_conc - 1.0) / 3.0)), pole: ["Solo", "Fleet"] },
+    ]
+    let persona = personality_for(traits)
+
+    // ----- comparisons -----
+    let active_hours = i64.wrap(hour_req.len())
+    let comparisons: List<Comparison> = [
+        Comparison { id: "books", value: round2(f(t_output) / 120_000.0), unit: "novels", text: "written out by Claude" },
+        Comparison { id: "read", value: round2(f(t_tokens) / 120_000.0), unit: "novels", text: "read, counting every cached re-read" },
+        Comparison { id: "typing", value: round2(f(t_output) * 0.75 / 40.0 / 60.0 / 24.0), unit: "days", text: "of non-stop typing at 40 words a minute" },
+        Comparison { id: "wikipedia", value: round2(f(t_tokens) / 6_000_000_000.0), unit: "Wikipedias", text: "of English Wikipedia text" },
+        Comparison { id: "waiting", value: round2(f(latency_ms_total) / 3600000.0), unit: "hours", text: "of Claude working while you waited" },
+    ]
+
+    // ----- meta -----
+    var sources: List<Source> = []
+    for row in try db.query(String("SELECT src, label, rows, first, last, status, note FROM source_info ORDER BY src")) {
+        let fr = int(row, 3)
+        let la = int(row, 4)
+        sources.push(Source { id: text(row, 0), label: text(row, 1), rows: int(row, 2), from: if fr > 0 { day_key(z, fr) } else { String() }, to: if la > 0 { day_key(z, la) } else { String() }, status: text(row, 5), note: text(row, 6) })
+    }
+    var by_source: List<MatchSource> = []
+    for s in loaded.by_source {
+        by_source.push(MatchSource { source: s.src.copy(), records: s.records, matched: s.matched })
+    }
+    var by_account: List<MatchSource> = []
+    for s in loaded.by_account {
+        by_account.push(MatchSource { source: s.src.copy(), records: s.records, matched: s.matched })
+    }
+    let top_model_label = if models.is_empty() { String() } else { models[0].label.copy() }
+    var top_project = String()
+    for p in projects {
+        if top_project.is_empty() and p.name != "Unattributed" and p.name != "scratch" {
+            top_project = p.name.copy()
+        }
+    }
+    let value_multiple: f64? = if plan_usd > 0.0 { some(round2(usd_total / plan_usd)) } else { none }
+    let plan_opt: f64? = if plan_usd > 0.0 { some(plan_usd) } else { none }
+
+    let w = Wrapped {
+        meta: Meta {
+            generated_at: iso_local(z, now_ms()),
+            year: opts.year,
+            tz: opts.tz.copy(),
+            from: period_from.copy(),
+            to: period_to.copy(),
+            days: days_total,
+            synthetic: false,
+            sources: sources,
+            matching: Matching { proxy_events: loaded.proxy_events, matched: loaded.proxy_matched, matched_pct: pct(loaded.proxy_matched, loaded.proxy_events - failures), by_source: by_source, by_account: by_account, unattributed_requests: ok_requests - attributed, attributed_pct: pct(attributed, ok_requests) },
+        },
+        totals: Totals { requests: requests, input: t_input, output: t_output, reasoning: t_reason, cache_read: t_cread, cache_write: t_cwrite, tokens: t_tokens, active_days: i64.wrap(day_keys.len()), threads: top_threads, sessions: cc_sessions, projects: i64.wrap(projects.len()), tool_calls: tool_total, failures: failures, active_hours: f(active_hours), user_turns: user_turns, subagents: sub_threads + cc_side },
+        cost: Cost { total_usd: round2(usd_total), by_model: by_model, by_kind: CostKinds { input: round2(usd_in), output: round2(usd_out), cache_read: round2(usd_cr), cache_write: round2(usd_cw) }, per_day_usd: if days_total > 0 { round2(usd_total / f(days_total)) } else { 0.0 }, most_expensive_day: DayUsd { date: exp_day, usd: round2(exp_usd) }, plan_usd: plan_opt, value_multiple: value_multiple },
+        models: models,
+        effort: effort,
+        time: Time { heatmap: heat, hours: hours, weekdays: weekdays, daily: daily, peak_hour: peak_hour, peak_weekday: peak_wd, streak: streak, current_streak: current, night_owl: NightOwl { score: owl_score, late_share: round2(late_share * 100.0), latest: if latest_ms > 0 { hhmm(z, latest_ms) } else { String() }, label: owl_label }, early_bird: EarlyBird { earliest: if earliest_ms > 0 { hhmm(z, earliest_ms) } else { String() } } },
+        records: Records {
+            busiest_day: BusiestDay { date: busiest_day.copy(), requests: busiest_n, tokens: geti(day_tok, busiest_day.copy()), usd: round2(getf(day_usd, busiest_day.copy())), top_project: busiest_proj },
+            longest_thread: thread_rec,
+            most_expensive_thread: pricey_rec,
+            biggest_request: RequestRecord { at: iso_local(z, big.ts), model: big.model.copy(), context: big.input + big.cread + big.cwrite, output: big.output, project: big.project.copy() },
+            longest_output: RequestRecord { at: iso_local(z, longest.ts), model: longest.model.copy(), context: longest.input + longest.cread + longest.cwrite, output: longest.output, project: longest.project.copy() },
+            longest_turn: long_turn,
+            most_tools_in_turn: busy_turn,
+            busiest_hour: HourRecord { at: if busy_hour.is_empty() { String() } else { "{busy_hour[..10]}T{busy_hour[11..]}:00" }, requests: busy_hour_n },
+        },
+        cache: Cache { hit_rate: pct(t_cread, t_input + t_cread + t_cwrite), read: t_cread, write: t_cwrite, saved_usd: round2(usd_saved) },
+        speed: Speed { latency_p50_ms: percentile(lat.copy(), 0.5), latency_p90_ms: percentile(lat.copy(), 0.9), ttft_p50_ms: percentile(ttft.copy(), 0.5), ttft_p90_ms: percentile(ttft.copy(), 0.9), slowest_ms: slowest, tokens_per_sec_p50: f(percentile(tps.copy(), 0.5)) / 10.0, by_model: speed_models },
+        failures: Failures { count: failures, rate: pct(failures, requests), by_status: by_status, worst_day: worst },
+        limits: Limits { near_misses: i64.wrap(near.len()), max_utilization: round2(max_util), windows_maxed: i64.wrap(maxed.len()), resets_claimed: claimed_resets, resets_available: left_resets, accounts: i64.wrap(acct_seen.len()), closest_call: closest, readings: readings },
+        projects: projects,
+        apps: apps,
+        machines: machines,
+        tools: tools,
+        files: files,
+        threads: Threads { count: top_threads, completed: completed, interrupted: interrupted, failed: failed_threads, avg_turns: avg_turns, median_turns: median_turns, subagents: sub_threads + cc_side, delegated: sub_threads, by_project: [] },
+        github: Github { commits: i64.wrap(commits.len()), prs_opened: prs_opened, prs_merged: prs_merged, lines_added: lines_add, lines_deleted: lines_del, repos_touched: i64.wrap(repos.len()), repos: repos, streak: commit_streak, commits_per_thread: if top_threads > 0 { round2(f(linked) / f(top_threads)) } else { 0.0 }, threads_with_commits: threads_with_commits, busiest_day: cbusy, first_commit: first_commit },
+        months: months,
+        firsts: firsts,
+        comparisons: comparisons,
+        personality: persona,
+        share: Share { top_model: top_model_label, top_project: top_project.copy(), tokens: t_tokens, usd: round2(usd_total), streak: streak_days, personality: String(), peak_hour: peak_hour, top_tool: top_tool, commits: i64.wrap(commits.len()) },
+    }
+    var wj = w
+    var bp: List<ProjectThreads> = []
+    for (p, n) in ranked(thread_proj) {
+        bp.push(ProjectThreads { project: p.copy(), threads: n })
+    }
+    wj.threads.by_project = bp
+    wj.share.personality = wj.personality.name.copy()
+    try write_text(out, wj.to_json_text())
+    _ = tools_on_requests
+    _ = first_session
+    _ = pr_branches
+}

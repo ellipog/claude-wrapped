@@ -1,0 +1,102 @@
+// Any other source, converted to one JSON object per line, one line per API request:
+//
+//   {"ts": "2026-11-02T10:00:00Z", "model": "claude-opus-5-5", "input": 1200, "output": 340,
+//    "cache_read": 50000, "cache_write": 0, "reasoning": 0, "project": "my-app", "app": "Cline",
+//    "session": "task-17", "latency_ms": 5400, "failed": false}
+//
+// Only ts and model are needed; ts is ISO 8601 or unix milliseconds. AGENTS.md shows how to make
+// this from Cline, the Anthropic Console's usage export, OpenRouter, Bedrock and others.
+import std.fs.{read_text, exists}
+import std.json.{json, Json}
+import std.sqlite.{Database}
+import req.{new_req, req_insert, put_req}
+import store.{clear_source, set_source, mark_source}
+import util.{iso_ms, is_work, now_ms}
+
+@json
+struct Line {
+    ts: Json
+    model: String
+    input: i64 = 0
+    output: i64 = 0
+    cache_read: i64 = 0
+    cache_write: i64 = 0
+    reasoning: i64 = 0
+    project: String = ""
+    app: String = ""
+    session: String = ""
+    effort: String = ""
+    latency_ms: i64 = 0
+    failed: bool = false
+    cost_usd: f64 = 0.0
+}
+
+pub fn extract_requests(db: Database, src: String, label: String, machine: String, path: String, words: List<String>, work: bool) ! Error {
+    if not exists(path.copy()) {
+        try mark_source(db, src.copy(), label.copy(), String("missing"), "{path} not found")
+        return
+    }
+    let text = try read_text(path.copy()) ?? String()
+    try clear_source(db, ["req"], src.copy())
+    try db.begin()
+    let st = try req_insert(db)
+    var n: i64 = 0
+    var bad: i64 = 0
+    var first: i64 = 0
+    var last: i64 = 0
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let l = match Line.from_json_text(line.copy()) {
+            ok(x) => x,
+            err(_) => {
+                bad += 1
+                continue
+            },
+        }
+        var ts = l.ts.as_i64() ?? 0
+        if ts == 0 {
+            ts = iso_ms(l.ts.as_str() ?? String())
+        }
+        if ts <= 0 {
+            bad += 1
+            continue
+        }
+        var r = new_req(src.copy(), machine.copy())
+        r.ts = ts
+        r.model = l.model.copy()
+        r.input = l.input
+        r.output = l.output
+        r.cread = l.cache_read
+        r.cwrite = l.cache_write
+        r.cwrite_1h = l.cache_write
+        r.reasoning = l.reasoning
+        r.project = l.project.copy()
+        if work or is_work(r.project.copy(), words.copy()) {
+            r.project = String("Work")
+        }
+        r.app = if l.app.is_empty() { label.copy() } else { l.app.copy() }
+        r.session = l.session.copy()
+        r.effort = l.effort.copy()
+        r.latency = l.latency_ms
+        r.failed = if l.failed { 1 } else { 0 }
+        r.cost = l.cost_usd
+        try put_req(st, r)
+        n += 1
+        if first == 0 or ts < first {
+            first = ts
+        }
+        if ts > last {
+            last = ts
+        }
+    }
+    st.finish()
+    try db.commit()
+    var note = String()
+    if bad > 0 {
+        note = "{bad} lines skipped"
+    }
+    try set_source(db, src.copy(), label.copy(), n, first, last, String("ok"), note, now_ms())
+}
+

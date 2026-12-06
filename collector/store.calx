@@ -1,0 +1,118 @@
+// The local store: data/store.sqlite. Each source replaces only its own rows, so a source that
+// isn't reachable this time (the Windows disk not mounted, the VPS down) keeps what it gave last.
+import std.sqlite.{Database, SqliteError, Value}
+
+pub const SCHEMA: str = #"
+CREATE TABLE IF NOT EXISTS req (
+    src TEXT NOT NULL,          -- proxy, proxy-t3, cc:<machine>, scan:<machine>
+    machine TEXT NOT NULL,
+    ts INTEGER NOT NULL,        -- unix ms
+    model TEXT NOT NULL,
+    effort TEXT NOT NULL DEFAULT '',
+    input INTEGER NOT NULL DEFAULT 0,
+    output INTEGER NOT NULL DEFAULT 0,
+    reasoning INTEGER NOT NULL DEFAULT 0,
+    cread INTEGER NOT NULL DEFAULT 0,
+    cwrite INTEGER NOT NULL DEFAULT 0,
+    cwrite_1h INTEGER NOT NULL DEFAULT 0,
+    latency INTEGER NOT NULL DEFAULT 0,
+    ttft INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    status INTEGER NOT NULL DEFAULT 0,
+    account TEXT NOT NULL DEFAULT '',
+    app TEXT NOT NULL DEFAULT '',
+    project TEXT NOT NULL DEFAULT '',
+    session TEXT NOT NULL DEFAULT '',
+    msg TEXT NOT NULL DEFAULT '',
+    tools INTEGER NOT NULL DEFAULT 0,
+    sidechain INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS req_src ON req(src);
+CREATE TABLE IF NOT EXISTS tool (
+    src TEXT NOT NULL, machine TEXT NOT NULL, ts INTEGER NOT NULL, session TEXT NOT NULL,
+    tool_id TEXT NOT NULL, name TEXT NOT NULL, file TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS tool_src ON tool(src);
+CREATE TABLE IF NOT EXISTS session (
+    src TEXT NOT NULL, machine TEXT NOT NULL, session TEXT NOT NULL, project TEXT NOT NULL,
+    app TEXT NOT NULL, cwd TEXT NOT NULL, branch TEXT NOT NULL, title TEXT NOT NULL,
+    first INTEGER NOT NULL, last INTEGER NOT NULL, turns INTEGER NOT NULL, user_turns INTEGER NOT NULL,
+    lines_added INTEGER NOT NULL, lines_removed INTEGER NOT NULL, cost_usd REAL NOT NULL,
+    sidechain INTEGER NOT NULL, version TEXT NOT NULL, api_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS session_src ON session(src);
+CREATE TABLE IF NOT EXISTS thread (
+    src TEXT NOT NULL, machine TEXT NOT NULL, thread TEXT NOT NULL, project TEXT NOT NULL,
+    title TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL, provider TEXT NOT NULL,
+    model TEXT NOT NULL, effort TEXT NOT NULL, runs INTEGER NOT NULL, completed INTEGER NOT NULL,
+    interrupted INTEGER NOT NULL, failed INTEGER NOT NULL, user_msgs INTEGER NOT NULL, msgs INTEGER NOT NULL,
+    items INTEGER NOT NULL, tool_items INTEGER NOT NULL, files_changed INTEGER NOT NULL,
+    lines_added INTEGER NOT NULL, lines_removed INTEGER NOT NULL, subagent INTEGER NOT NULL,
+    parent TEXT NOT NULL, branch TEXT NOT NULL, sessions TEXT NOT NULL, work_ms INTEGER NOT NULL,
+    tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL, tokens_cached INTEGER NOT NULL,
+    deleted INTEGER NOT NULL, worktree TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS thread_src ON thread(src);
+CREATE TABLE IF NOT EXISTS run (
+    src TEXT NOT NULL, machine TEXT NOT NULL, thread TEXT NOT NULL, started INTEGER NOT NULL,
+    ended INTEGER NOT NULL, status TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
+    tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL, tokens_cached INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS run_src ON run(src);
+CREATE TABLE IF NOT EXISTS limit_reading (
+    ts INTEGER NOT NULL, account TEXT NOT NULL, win TEXT NOT NULL, util REAL NOT NULL,
+    reset INTEGER NOT NULL, status TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS offer (
+    account TEXT NOT NULL, grant_id TEXT NOT NULL, label TEXT NOT NULL, total INTEGER NOT NULL,
+    remaining INTEGER NOT NULL, starts TEXT NOT NULL, ends TEXT NOT NULL, tier TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gh_commit (
+    repo TEXT NOT NULL, sha TEXT NOT NULL, ts INTEGER NOT NULL, added INTEGER NOT NULL,
+    deleted INTEGER NOT NULL, files INTEGER NOT NULL, subject TEXT NOT NULL, author TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gh_pr (
+    repo TEXT NOT NULL, number INTEGER NOT NULL, created INTEGER NOT NULL, merged INTEGER NOT NULL,
+    closed INTEGER NOT NULL, head TEXT NOT NULL, additions INTEGER NOT NULL, deletions INTEGER NOT NULL,
+    title TEXT NOT NULL, state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_info (
+    src TEXT PRIMARY KEY, label TEXT NOT NULL, rows INTEGER NOT NULL, first INTEGER NOT NULL,
+    last INTEGER NOT NULL, status TEXT NOT NULL, note TEXT NOT NULL, extracted INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rates (
+    model TEXT PRIMARY KEY, input REAL NOT NULL, output REAL NOT NULL, cread REAL NOT NULL,
+    cwrite REAL NOT NULL, cwrite_1h REAL NOT NULL
+);
+"#
+
+pub fn open_store(path: String) -> Database ! SqliteError {
+    let db = try Database.open(path)
+    _ = try db.execute(String("PRAGMA journal_mode = WAL"))
+    _ = try db.execute(String("PRAGMA synchronous = NORMAL"))
+    try db.execute_script(String(SCHEMA))
+    // Added after the first release: a known cost for the request, which wins over the price table.
+    if let err(_) = db.execute(String("ALTER TABLE req ADD COLUMN cost REAL NOT NULL DEFAULT 0")) {
+        // already there
+    }
+    return db
+}
+
+// Removes what a source gave last time from the tables it writes.
+pub fn clear_source(db: Database, tables: List<str>, src: String) ! SqliteError {
+    for t in tables {
+        _ = try db.execute("DELETE FROM {t} WHERE src = ?", [Value.Text(src.copy())])
+    }
+}
+
+pub fn set_source(db: Database, src: own String, label: own String, rows: i64, first: i64, last: i64, status: own String, note: own String, at: i64) ! SqliteError {
+    _ = try db.execute(String("INSERT OR REPLACE INTO source_info VALUES (?, ?, ?, ?, ?, ?, ?, ?)"), [Value.Text(src), Value.Text(label), Value.Int(rows), Value.Int(first), Value.Int(last), Value.Text(status), Value.Text(note), Value.Int(at)])
+}
+
+// Marks a source as not reachable this time, keeping its rows and its last counts.
+pub fn mark_source(db: Database, src: String, label: String, status: String, note: String) ! SqliteError {
+    let n = try db.execute(String("UPDATE source_info SET status = ?, note = ? WHERE src = ?"), [Value.Text(status.copy()), Value.Text(note.copy()), Value.Text(src.copy())])
+    if n == 0 {
+        try set_source(db, src.copy(), label.copy(), 0, 0, 0, status.copy(), note.copy(), 0)
+    }
+}

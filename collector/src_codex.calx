@@ -1,0 +1,162 @@
+// OpenAI Codex CLI session logs (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl). Each
+// `token_count` event carries the last request's usage; `turn_context` names the model and
+// working directory; `session_meta` names the app that started it (originator).
+import std.fs.{read, walk, Kind, Entry, exists}
+import std.json.{json}
+import std.sqlite.{Database}
+import req.{Req, new_req, req_insert, put_req}
+import store.{clear_source, set_source, mark_source}
+import util.{iso_ms, project_from_cwd, now_ms}
+
+@json
+struct Usage {
+    input_tokens: i64 = 0
+    cached_input_tokens: i64 = 0
+    cache_write_input_tokens: i64 = 0
+    output_tokens: i64 = 0
+    reasoning_output_tokens: i64 = 0
+    total_tokens: i64 = 0
+}
+
+@json
+struct Info {
+    total_token_usage: Usage?
+    last_token_usage: Usage?
+}
+
+@json
+struct Payload {
+    @json_key("type")
+    kind: String?
+    model: String?
+    cwd: String?
+    effort: String?
+    originator: String?
+    id: String?
+    info: Info?
+}
+
+@json
+struct Line {
+    timestamp: String?
+    @json_key("type")
+    kind: String?
+    payload: Payload?
+}
+
+struct Job {
+    path: String
+    reqs: List<Req>
+    sessions: i64
+}
+
+fn app_name(originator: String) -> String {
+    if originator.starts_with("codex_cli") {
+        return String("Codex CLI")
+    }
+    if originator.contains("vscode") {
+        return String("Codex (VS Code)")
+    }
+    if originator.is_empty() {
+        return String("Codex")
+    }
+    return "Codex ({originator})"
+}
+
+fn parse_job(job: mut Job, src: String, machine: String, words: List<String>, work: bool) {
+    let bytes = match read(job.path.copy()) { ok(b) => b, err(_) => return }
+    let text = String.from_utf8(bytes) ?? String()
+    var model = String()
+    var cwd = String()
+    var effort = String()
+    var app = String("Codex")
+    var session = String()
+    var last_total: i64 = -1
+    for line in text.lines() {
+        if not (line.contains("\"token_count\"") or line.contains("\"turn_context\"") or line.contains("\"session_meta\"")) {
+            continue
+        }
+        let l = match Line.from_json_text(line.copy()) { ok(x) => x, err(_) => continue }
+        let p = l.payload ?? Payload { kind: none, model: none, cwd: none, effort: none, originator: none, id: none, info: none }
+        let kind = l.kind ?? String()
+        if kind == "session_meta" {
+            session = p.id.copy() ?? String()
+            cwd = p.cwd.copy() ?? cwd.copy()
+            app = app_name(p.originator.copy() ?? String())
+            job.sessions += 1
+        } else if kind == "turn_context" {
+            model = p.model.copy() ?? model.copy()
+            cwd = p.cwd.copy() ?? cwd.copy()
+            effort = p.effort.copy() ?? effort.copy()
+        } else if kind == "event_msg" and (p.kind.copy() ?? String()) == "token_count" {
+            let info = p.info else {
+                continue    // a rate-limit update without usage
+            }
+            let total = if let t = info.total_token_usage { t.total_tokens } else { -1 }
+            if total >= 0 and total == last_total {
+                continue    // the same usage again, no new request
+            }
+            last_total = total
+            let u = info.last_token_usage else {
+                continue
+            }
+            var r = new_req(src.copy(), machine.copy())
+            r.ts = iso_ms(l.timestamp.copy() ?? String())
+            r.model = if model.is_empty() { String("codex") } else { model.copy() }
+            r.effort = effort.copy()
+            // OpenAI counts cached tokens inside input_tokens.
+            r.cread = u.cached_input_tokens
+            r.input = u.input_tokens - u.cached_input_tokens
+            if r.input < 0 {
+                r.input = 0
+            }
+            r.cwrite = u.cache_write_input_tokens
+            r.output = u.output_tokens
+            r.reasoning = u.reasoning_output_tokens
+            r.app = app.copy()
+            r.session = session.copy()
+            r.project = if work { String("Work") } else { project_from_cwd(cwd.copy(), words.copy()) }
+            if r.ts > 0 {
+                job.reqs.push(r)
+            }
+        }
+    }
+}
+
+pub fn extract_codex(db: Database, src: String, label: String, machine: String, dir: String, words: List<String>, work: bool) ! Error {
+    if not exists(dir.copy()) {
+        try mark_source(db, src.copy(), label.copy(), String("missing"), "{dir} not found")
+        return
+    }
+    var jobs: List<Job> = []
+    for e in match walk(dir.copy()) { ok(x) => x, err(_) => List<Entry>() } {
+        if e.kind == Kind.File and e.path.ends_with(".jsonl") {
+            jobs.push(Job { path: e.path.copy(), reqs: [], sessions: 0 })
+        }
+    }
+    parallel for job in mut jobs {
+        parse_job(mut job, src, machine, words, work)
+    }
+    try clear_source(db, ["req"], src.copy())
+    try db.begin()
+    let st = try req_insert(db)
+    var n: i64 = 0
+    var first: i64 = 0
+    var last: i64 = 0
+    for job in jobs {
+        for r in job.reqs {
+            try put_req(st, r)
+            n += 1
+            if first == 0 or r.ts < first {
+                first = r.ts
+            }
+            if r.ts > last {
+                last = r.ts
+            }
+        }
+    }
+    st.finish()
+    try db.commit()
+    let state = if jobs.is_empty() { String("empty") } else { String("ok") }
+    try set_source(db, src.copy(), label.copy(), n, first, last, state, "{jobs.len()} sessions", now_ms())
+}

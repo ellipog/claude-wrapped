@@ -1,0 +1,30 @@
+<!doctype html>
+<!-- Screenshot frame. Headless Chromium won't make a window narrower than 500 px, so phone shots
+     load the app in an iframe of the wanted size and the script crops the picture to it.
+     /tools/screens/frame.html?w=390&h=844&u=/web/%3Fsample%26still%23card%3D3
+     h=full grows the frame to the page's full height and reports it in data-h. -->
+<meta charset="utf-8">
+<title>frame</title>
+<style>html, body { margin: 0; background: #000; overflow: hidden; } iframe { border: 0; display: block; position: absolute; left: 0; top: 0; }</style>
+<iframe id="f" allow="autoplay"></iframe>
+<script>
+  const q = new URLSearchParams(location.search);
+  const f = document.getElementById('f');
+  const w = +q.get('w') || 390;
+  const full = q.get('h') === 'full';
+  f.width = w;
+  f.height = full ? 844 : +q.get('h') || 844;
+  f.src = q.get('u') || '/web/?sample&still';
+  const poll = setInterval(() => {
+    const doc = f.contentDocument;
+    if (!doc || doc.documentElement.dataset.ready !== '1') return;
+    clearInterval(poll);
+    if (full) {
+      const h = Math.ceil(doc.documentElement.scrollHeight);
+      f.height = h;
+      document.documentElement.dataset.h = String(h);
+    }
+    if (doc.documentElement.dataset.export) document.documentElement.dataset.export = doc.documentElement.dataset.export;
+    document.documentElement.dataset.ready = '1';
+  }, 50);
+</script>

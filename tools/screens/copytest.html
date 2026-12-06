@@ -1,0 +1,380 @@
+<!doctype html>
+<!-- Checks the story's copy. Every card is mounted at every seed, on the sample and on awkward
+     data (nothing there, nulls, zeros, long names, other vendors, the unusual branches), on a
+     360 x 740 and a 390 x 844 stage, and each line is read back: no holes (undefined, NaN, empty
+     quotes), small lines within two lines, nothing pushed off the stage. Then the real page is
+     opened to check the seed: ?seed, ?still, a reload, a replay, and a saved picture.
+
+       calx serve . --port 8787             from the repo root
+       calx tools/screens/copytest.calx     runs this page and prints what it found
+
+     To read the lines themselves, dump the report (the real page's wipes need real time, so this
+     way of running it takes ?nolive):
+       chromium --headless --no-sandbox --enable-unsafe-swiftshader --window-size=500,900 \
+         --virtual-time-budget=600000 --dump-dom \
+         'http://127.0.0.1:8787/tools/screens/copytest.html?nolive&lines' | grep -o '<pre id="out">.*'
+
+     ?lines adds every line seen on the sample, pool by pool, to the report (?lines=flip for another
+     data set). ?data=sample runs one data set, ?seeds=4 fewer seeds, ?seed=5 that seed only, and
+     ?nolive leaves out the real page.
+     ?stage is the page's other half: the stage the checks run on, loaded in a frame by this one. -->
+<meta charset="utf-8">
+<title>copytest</title>
+<style>html, body { margin: 0; background: #000; color: #ccc; font: 12px monospace; } iframe { border: 0; display: block; } pre { white-space: pre-wrap; }</style>
+<body>
+<script type="module">
+const q = new URLSearchParams(location.search);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const HOLE = /undefined|NaN|Infinity|\[object|\bnull\b|""|''|“”|\(\)|\s{2,}|\s[.,:]|\.\.|,\.|^\s|\s$/;
+
+// ---- the stage: runs inside a frame of the size under test ------------------------------------
+if (q.has('stage')) {
+  for (const href of ['base', 'story', 'dash']) {
+    const l = document.createElement('link');
+    l.rel = 'stylesheet'; l.href = `../../web/css/${href}.css`;
+    document.head.append(l);
+  }
+  document.body.innerHTML = '<canvas id="bg"></canvas><div id="app"></div>';
+  const [{ LINES, TYPES, typeFor }, { setSeed }, { Field }, { Story }] = await Promise.all([
+    import('../../web/copy.js'), import('../../web/js/rng.js'), import('../../web/js/dither.js'), import('../../web/js/story.js'),
+  ]);
+  await sleep(50);
+  try { await Promise.all([document.fonts.load('37px "Jersey 10"'), document.fonts.load('16.5px "Departure Mono"')]); } catch { /* measured with what loaded */ }
+  const field = new Field(document.getElementById('bg'), { cpu: true });
+  const root = document.getElementById('app');
+
+  // Where each line of a card sits: [field, class, most lines it may take, wrapper].
+  const SMALL = { note: ['note', 2], foot: ['foot', 2], kick: ['kick', 2], unit: ['unit', 3] };
+  const PLACES = {
+    intro: { line: ['note', 2] },
+    model: { kick: ['say', 4], ask: ['note', 1], right: ['verdict note', 1], wrong: ['verdict note', 1], note: ['foot', 2], share: ['unit', 2] },
+    value: { kick: ['kick', 2], foot: ['note', 2], priciest: ['foot', 2], multNote: ['note', 2], multUnit: ['say', 2] },
+    firsts: { kick: ['say', 4] },
+    door: { kick: ['say', 3] },
+  };
+
+  window.stage = {
+    // Mounts every card of `data` at each seed. Returns what went wrong and what was said.
+    check(data, seeds, name) {
+      const problems = [], said = {}, cards = new Set();
+      const note = (seed, card, what, text) => problems.push({ data: name, size: `${innerWidth}x${innerHeight}`, seed, card, what, text: String(text).slice(0, 160) });
+      const hear = (key, text) => { if (text) (said[key] = said[key] || new Set()).add(text); };
+      for (const seed of seeds) {
+        setSeed(seed);
+        let story;
+        try {
+          story = new Story({ root, data, field, flags: { still: true, sample: true, nogl: true, phase: null, reduced: false }, sample: true, onDashboard() {} });
+          story.start(0);
+        } catch (e) { note(seed, '-', 'the story threw', e && e.stack || e); continue; }
+        // A card to measure lines in: the same column, classes and fonts as a real one.
+        const ruler = document.createElement('section');
+        ruler.className = 'card card--top';
+        ruler.style.cssText = 'visibility:hidden;pointer-events:none';
+        story.stage.append(ruler);
+        const lines = (cls, text, wrap) => {
+          const p = document.createElement('p');
+          p.className = cls; p.textContent = text;
+          let host = ruler;
+          if (wrap) { host = document.createElement('div'); host.className = wrap; host.style.display = 'flex'; ruler.append(host); }
+          host.append(p);
+          const n = Math.round(p.offsetHeight / parseFloat(getComputedStyle(p).lineHeight));
+          (wrap ? host : p).remove();
+          return n;
+        };
+        const read = (card, key, text, cls, max, wrap) => {
+          if (typeof text !== 'string' || !text) return;
+          hear(`${card}.${key}`, text);
+          if (HOLE.test(text)) note(seed, card, `hole in ${key}`, text);
+          if (cls) { const n = lines(cls, text, wrap); if (n > max) note(seed, card, `${key} takes ${n} lines, ${max} allowed`, text); }
+        };
+        for (let i = 0; i < story.cards.length; i++) {
+          const card = story.cards[i], id = card.id;
+          cards.add(id);
+          let L;
+          try {
+            story.mount(i, true);
+            L = id === 'units' ? LINES.units(data, story.used.comparison) : LINES[id] ? LINES[id](data) : {};
+          } catch (e) { note(seed, id, 'the card threw', e && e.stack || e); continue; }
+          for (const [key, value] of Object.entries(L)) {
+            const [cls, max] = (PLACES[id] && PLACES[id][key]) || SMALL[key] || [];
+            read(id, key, value, cls, max);
+          }
+          for (const p of L.plates || []) { read(id, `plate ${p.label}`, p.detail, 'plate__d', 2, 'plate'); read(id, `plate ${p.label} value`, p.value); }
+          for (const r of L.rows || []) read(id, `row ${r.id}`, r.text, 'unitrow__t', 2);
+          if (id === 'type') read(id, 'blurb', typeFor(data.personality).blurb);
+          // What the card put on the stage, both halves of a two-part card.
+          const el = story.cardEl, stage = story.stage.getBoundingClientRect();
+          const text = el.textContent.replace(/\s+/g, ' ');
+          if (/undefined|NaN|Infinity|\[object|\bnull\b|""|''/.test(text)) note(seed, id, 'hole on the card', text);
+          const states = el.querySelector('.phase') ? [true, false] : [null];
+          const was = el.classList.contains('is-b');
+          for (const b of states) {
+            if (b != null) el.classList.toggle('is-b', b);
+            let top = Infinity, bottom = -Infinity;
+            for (const e of el.querySelectorAll(':scope > *, :scope > .phase > *')) {
+              if (e.classList.contains('phase') || !e.offsetHeight || !e.offsetWidth) continue;
+              const r = e.getBoundingClientRect();
+              top = Math.min(top, r.top); bottom = Math.max(bottom, r.bottom);
+            }
+            const half = b == null ? '' : b ? ' (second part)' : ' (first part)';
+            if (top < stage.top + 54) note(seed, id, `runs under the header by ${Math.round(stage.top + 54 - top)} px${half}`, '');
+            if (bottom > stage.bottom) note(seed, id, `runs off the bottom by ${Math.round(bottom - stage.bottom)} px${half}`, '');
+          }
+          if (states.length > 1) el.classList.toggle('is-b', was);
+          for (const e of el.querySelectorAll('.note, .foot')) {
+            if (!e.offsetHeight) continue;
+            const n = Math.round(e.offsetHeight / parseFloat(getComputedStyle(e).lineHeight));
+            if (n > 2 && !e.classList.contains('tblurb') && !e.closest('.tcard')) note(seed, id, `a small line takes ${n} lines on the card`, e.textContent);
+          }
+        }
+        ruler.remove();
+        story.stop();
+      }
+      // Every blurb of every type, whatever type the data has.
+      for (const [code, t] of Object.entries(TYPES)) for (const b of t.blurbs) { if (HOLE.test(b)) note('-', 'type', `hole in the ${code} blurb`, b); }
+      return { problems, cards: [...cards], said: Object.fromEntries(Object.entries(said).map(([k, v]) => [k, [...v]])) };
+    },
+  };
+  document.documentElement.dataset.ready = '1';
+} else {
+  // ---- the harness ---------------------------------------------------------------------------
+  const out = document.createElement('pre');
+  out.id = 'out';
+  const report = { ok: false, problems: [], checks: [], counts: {} };
+  const check = (name, pass, detail = '') => report.checks.push({ name, pass: !!pass, detail: String(detail) });
+
+  async function frame(w, h, src) {
+    const f = document.createElement('iframe');
+    f.width = w; f.height = h; f.src = src;
+    document.body.append(f);
+    for (let i = 0; i < 400; i++) { await sleep(25); try { if (f.contentDocument?.documentElement.dataset.ready === '1') return f; } catch { /* still loading */ } }
+    throw new Error(`${src} did not load`);
+  }
+
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+  // Every value of an object tree, rewritten by fn(value, key).
+  const walk = (o, fn, key = '') => (Array.isArray(o) ? o.map((v) => walk(v, fn, key)) : o && typeof o === 'object' ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, walk(v, fn, k)])) : fn(o, key));
+  function rng(seed) { let x = seed || 1; return () => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x / 2 ** 32; }; }
+
+  function fixtures(sample) {
+    const all = { sample };
+    all.bare = { meta: { year: 2026 } };
+    all.sparse = { meta: { year: 2026, from: '2026-12-05', to: '2026-12-05', days: 1 }, totals: { requests: 3, tokens: 4200, active_days: 1 }, models: [{ model: 'gpt-6', requests: 3 }], share: { tokens: 4200 } };
+    all.nulls = walk(clone(sample), (v, k) => (k === 'year' ? v : typeof v === 'number' ? null : typeof v === 'string' ? '' : v));
+    all.emptied = Object.fromEntries(Object.entries(clone(sample)).map(([k, v]) => [k, Array.isArray(v) ? [] : k === 'meta' ? v : null]));
+    all.zeros = walk(clone(sample), (v, k) => (k === 'year' ? v : typeof v === 'number' ? 0 : v));
+    all.ones = walk(clone(sample), (v, k) => (k === 'year' ? v : typeof v === 'number' ? 1 : v));
+
+    // Long names, other vendors and numbers a thousand times the size.
+    const long = walk(clone(sample), (v, k) => (typeof v === 'number' && !/year|share|score|rate|hour|weekday|utilization|multiple|pct|days|status/.test(k) ? v * 1000 : v));
+    const LONG = 'the-extremely-long-project-name-nobody-asked-for';
+    long.projects.forEach((p, i) => { p.name = `${LONG}-${i + 1}`; });
+    long.models = long.models.map((m, i) => ({ ...m, model: ['gpt-6-turbo-preview-2026-11-20', 'gemini-3-pro-experimental-0925', 'claude-opus-5-5', 'llama-4-405b-instruct-q8', 'mistral-large-latest'][i], label: i === 2 ? m.label : undefined, family: undefined }));
+    long.cost.by_model = long.models.map((m) => ({ model: m.model, usd: m.usd }));
+    long.speed.by_model = long.models.slice(0, 3).map((m, i) => ({ model: m.model, ttft_p50_ms: 900 + i * 2400, latency_p50_ms: 4000 }));
+    long.tools.forEach((t, i) => { t.name = ['mcp__some_server__do_the_thing_with_a_very_long_name', 'local_shell', 'apply_patch'][i] || `${t.name}_with_a_long_suffix_${i}`; });
+    long.files.forEach((f) => { f.path = `packages/${LONG}/src/features/onboarding/components/${f.path}`; });
+    long.records.busiest_day.top_project = LONG;
+    long.records.longest_thread.title = 'Rewrite the sync engine so that it copes with every edge case anybody has ever reported, and a few nobody has';
+    long.records.biggest_request.project = LONG;
+    long.months.forEach((m) => { m.top_project = LONG; m.top_model = 'gpt-6-turbo-preview-2026-11-20'; });
+    long.firsts.forEach((f) => { f.detail = 'example/the-long-repository-name'; });
+    long.comparisons.push({ id: 'moon', value: 12.5, unit: 'trips to the Moon', text: 'if every token were a metre of string, which it is not, but imagine' });
+    long.share.top_project = LONG; long.share.top_model = 'gpt-6-turbo-preview-2026-11-20'; long.share.top_tool = long.tools[0].name;
+    long.time.night_owl.label = 'Extremely committed night owl';
+    all.long = long;
+
+    // The other side of most conditions.
+    const flip = clone(sample);
+    Object.assign(flip.meta, { from: '2026-01-01', to: '2026-12-31', days: 365 });
+    Object.assign(flip.totals, { requests: 420, tokens: 610000, output: 240000, reasoning: 9000, cache_read: 40000, active_days: 61, threads: 140, sessions: 4, projects: 1, tool_calls: 900, user_turns: 400 });
+    Object.assign(flip.cost, { total_usd: 86.4, per_day_usd: 0.24, plan_usd: 480, value_multiple: 0.18, most_expensive_day: { date: '2026-03-14', usd: 0.4 } });
+    flip.models = [{ model: 'claude-haiku-5-5', label: 'Haiku 5.5', family: 'haiku', requests: 420, share: 100 }];
+    flip.effort = [{ effort: 'max', requests: 250, share: 60 }, { effort: 'low', requests: 170, share: 40 }];
+    Object.assign(flip.time, { peak_hour: 10, peak_weekday: 5, weekdays: [10, 10, 10, 10, 10, 190, 180], streak: { days: 9, from: '2026-12-23', to: '2026-12-31' }, current_streak: { days: 9, from: '2026-12-23', to: '2026-12-31' }, night_owl: { score: 12, late_share: 3, latest: '22:41', label: 'Early bird' }, early_bird: { earliest: '05:10' } });
+    flip.time.hours = flip.time.hours.map((v, i) => (i === 13 ? 0 : v));
+    flip.records.busiest_day = { date: '2026-03-14', requests: 20, tokens: 30000, usd: 0.4, top_project: 'notes' };
+    Object.assign(flip.records.longest_thread, { turns: 4, hours: 0.4, messages: 9 });
+    Object.assign(flip.records.biggest_request, { at: '2026-03-14T14:02:00+01:00', context: 9000, project: '' });
+    flip.records.longest_output.output = 500;
+    flip.cache = { hit_rate: 22, read: 40000, write: 60000, saved_usd: 1.2 };
+    flip.speed = { latency_p50_ms: 900, ttft_p50_ms: 600, slowest_ms: 8000, tokens_per_sec_p50: 9, by_model: [{ model: 'claude-haiku-5-5', ttft_p50_ms: 600 }] };
+    flip.failures = { count: 50, rate: 12, by_status: [{ status: 429, count: 40 }], worst_day: { date: '2026-03-14', count: 50 } };
+    flip.limits = { near_misses: 0, max_utilization: 0.4, windows_maxed: 0, resets_claimed: 0, closest_call: { at: '2026-03-14', window: '5h', utilization: 0.4 } };
+    flip.projects = [{ name: 'notes', requests: 420, share: 100, threads: 1 }];
+    flip.tools = [{ name: 'Read', calls: 720, share: 80 }, { name: 'Edit', calls: 180, share: 20 }];
+    flip.files = [{ path: 'notes/README.md', edits: 40 }];
+    Object.assign(flip.github, { commits: 4, prs_opened: 6, prs_merged: 6, lines_added: 900, lines_deleted: 2400, repos_touched: 1, commits_per_thread: 2.3, busiest_day: { date: '2026-03-14', commits: 2 } });
+    flip.months = [{ month: '2026-03', label: 'March', requests: 420, top_project: 'notes', top_model: 'claude-haiku-5-5', active_days: 61 }];
+    flip.comparisons = [{ id: 'wikipedia', value: 0.0001, unit: 'Wikipedias', text: 'of English Wikipedia text' }, { id: 'books', value: 0.9, unit: 'novels', text: 'written out by Claude' }];
+    flip.personality.code = 'DQTS';
+    all.flip = flip;
+
+    // The middle of the ranges, and a streak that is still going.
+    const mid = clone(sample);
+    Object.assign(mid.time, { peak_hour: 19, peak_weekday: 4, night_owl: { score: 55, late_share: 52, latest: '01:20', label: 'Night owl' }, early_bird: { earliest: '09:30' }, current_streak: clone(sample.time.streak) });
+    Object.assign(mid.cost, { per_day_usd: 42, plan_usd: 400, total_usd: 1974, value_multiple: 4.9 });
+    mid.models[0].share = 41; mid.models[1].share = 39;
+    mid.effort = [{ effort: 'medium', requests: 900, share: 70 }, { effort: 'low', requests: 300, share: 20 }, { effort: 'high', requests: 100, share: 10 }];
+    mid.cache.hit_rate = 61;
+    mid.limits.closest_call.utilization = 0.8; mid.limits.windows_maxed = 1;
+    mid.projects[0].share = 82; mid.projects[0].name = 'tmp';
+    mid.files[0].path = 'app/styles/main.css';
+    mid.tools[0].name = 'Agent';
+    mid.speed.ttft_p50_ms = 4200;
+    Object.assign(mid.github, { lines_added: 1000, lines_deleted: 100, prs_opened: 2, repos_touched: 2, commits_per_thread: 0.05 });
+    mid.months = mid.months.map((m, i) => ({ ...m, requests: 1000 * (i + 1), top_project: 'orbit' }));
+    mid.records.busiest_day.date = '2026-11-27'; // a Friday
+    mid.personality.code = 'DPBS';
+    all.mid = mid;
+
+    // The sample with a third of its values missing, six different ways. A row keeps what names it.
+    for (let n = 1; n <= 6; n++) {
+      const r = rng(n * 7919);
+      all[`holes${n}`] = walk(clone(sample), (v, k) => (/^(year|name|path|label|model|effort|month|what|id)$/.test(k) || r() > 0.33 ? v : null));
+    }
+    return all;
+  }
+
+  // ---- the real page: seeds, replays and saved pictures ----------------------------------------
+  async function live() {
+    const f = document.createElement('iframe');
+    f.width = 390; f.height = 844;
+    document.body.append(f);
+    const doc = () => f.contentDocument, win = () => f.contentWindow;
+    const load = async (url) => {
+      f.src = 'about:blank'; await sleep(60);
+      f.src = url;
+      for (let i = 0; i < 400; i++) { await sleep(25); try { if (doc()?.documentElement.dataset.ready === '1' && doc().querySelector('.card')) return; } catch { /* loading */ } }
+      throw new Error(`${url} did not load`);
+    };
+    const until = async (fn, ms = 4000) => { for (let i = 0; i < ms / 25; i++) { if (fn()) return true; await sleep(25); } return false; };
+    // The page's own copy of the seed module, reached through a module script put into the page.
+    const seedNow = async () => {
+      if (!win().__seedOf) {
+        const s = doc().createElement('script');
+        s.type = 'module';
+        s.textContent = "import { seed } from './js/rng.js'; window.__seedOf = seed;";
+        doc().head.append(s);
+        await until(() => win().__seedOf);
+      }
+      return win().__seedOf();
+    };
+    const small =() => [...doc().querySelectorAll('.stage .card .kick, .stage .card .note, .stage .card .foot')].map((e) => e.textContent.trim()).filter(Boolean).join(' | ');
+    const key = (k) => win().dispatchEvent(new (win().KeyboardEvent)('keydown', { key: k, bubbles: true, cancelable: true }));
+    const count = () => doc().querySelector('.chrome__count')?.textContent || '';
+    const app = '../../web/';
+
+    await load(`${app}?sample&still&seed=3#card=night`);
+    const three = small();
+    check('?seed=3 is used', await seedNow() === 3, await seedNow());
+    await load(`${app}?sample&still&seed=3#card=night`);
+    check('?seed=3 says the same thing twice', small() === three, three);
+    await load(`${app}?sample&still&seed=4#card=night`);
+    check('?seed=4 says something else', small() !== three, small());
+    await load(`${app}?sample&still#card=night`);
+    const still = small(), stillSeed = await seedNow();
+    await load(`${app}?sample&still#card=night`);
+    check('?still has a fixed seed', await seedNow() === stillSeed && small() === still, `seed ${stillSeed}: ${still}`);
+    await load(`${app}?sample&still&seed=${stillSeed}#card=night`);
+    check('?still is that seed', small() === still);
+
+    try { win().sessionStorage.removeItem('wrapped-seed'); } catch { /* storage is off */ }
+    await load(`${app}?sample#card=night`);
+    const first = await seedNow();
+    await until(() => doc().querySelector('.card .foot'));
+    const before = small();
+    // A key pressed while a wipe is still running is ignored, as it is for a person.
+    const idle = () => until(() => doc().querySelector('.wipe')?.style.display !== 'block');
+    key('ArrowRight'); await until(() => !count().startsWith('07/')); await idle();
+    key('ArrowLeft'); await until(() => count().startsWith('07/')); await idle();
+    await until(() => doc().querySelector('.card .foot'));
+    check('going on a card and back keeps the lines', small() === before && await seedNow() === first, before);
+    await load(`${app}?sample#card=night`);
+    const second = await seedNow();
+    await until(() => doc().querySelector('.card .foot'));
+    check('a reload takes the next seed', second === first + 1, `${first} -> ${second}`);
+    check('a reload changes the lines', small() !== before, small());
+
+    // Replay from the last card.
+    const rail = [...doc().querySelectorAll('.rail--index button')];
+    rail[rail.length - 1].click();
+    const there = await until(() => doc().querySelector('[data-go="replay"]'), 8000);
+    check('the last card has Replay', there, count());
+    if (there) {
+      await idle();
+      doc().querySelector('[data-go="replay"]').click();
+      await until(() => count().startsWith('01/')); await idle();
+      check('replay takes the next seed', await seedNow() === second + 1, `${second} -> ${await seedNow()}`);
+      const intro = small();
+      key('ArrowRight'); await until(() => count().startsWith('02/')); await idle();
+      key('Home'); await until(() => count().startsWith('01/')); await idle();
+      check('the Home key takes the next seed', await seedNow() === second + 2, `${await seedNow()}`);
+      check('a replay changes the lines', small() !== intro, `${intro} / ${small()}`);
+    }
+
+    // A saved picture says what the card says.
+    await load(`${app}?sample&seed=8#card=night`);
+    await until(() => doc().querySelector('.card .foot'));
+    await sleep(2600);
+    const shown = small();
+    let saved = '';
+    const watch = new (win().MutationObserver)((list) => { for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1 && n.classList.contains('xhost')) saved = 'pending'; });
+    watch.observe(doc().body, { childList: true });
+    const grab = win().setInterval(() => { const h = doc().querySelector('.xhost .card'); if (h && h.textContent.trim()) saved = [...h.querySelectorAll('.kick, .note, .foot')].map((e) => e.textContent.trim()).filter(Boolean).join(' | '); }, 1);
+    const click = win().HTMLAnchorElement.prototype.click;
+    let file = '';
+    win().HTMLAnchorElement.prototype.click = function () { file = this.download; };
+    const button = doc().querySelector('.save [data-kind="png"]');
+    if (button) {
+      button.click();
+      await until(() => file, 20000);
+      check('the saved picture says what the card says', saved === shown, `${saved} / ${shown}`);
+      check('the picture was made', /\.png$/.test(file), file);
+    } else check('the save row has a picture button', false);
+    win().clearInterval(grab); watch.disconnect();
+    win().HTMLAnchorElement.prototype.click = click;
+
+    const errors = win().__errors || [];
+    check('no page errors', errors.length === 0, errors.join(' | '));
+    f.remove();
+  }
+
+  try {
+    const sample = await (await fetch('../../sample/wrapped.sample.json')).json();
+    const all = fixtures(sample);
+    const only = q.get('data');
+    const seeds = q.get('seed') ? [+q.get('seed')] : Array.from({ length: +q.get('seeds') || 12 }, (_, i) => i);
+    for (const [w, h] of [[360, 740], [390, 844]]) {
+      const f = await frame(w, h, `${location.pathname}?stage`);
+      const errors = [];
+      f.contentWindow.addEventListener('error', (e) => errors.push(e.message));
+      f.contentWindow.addEventListener('unhandledrejection', (e) => errors.push(String(e.reason)));
+      for (const [name, data] of Object.entries(all)) {
+        if (only && only !== name) continue;
+        const r = f.contentWindow.stage.check(data, seeds, name);
+        report.problems.push(...r.problems);
+        report.counts[`${name} ${w}x${h}`] = `${r.cards.length} cards, ${Object.values(r.said).reduce((s, v) => s + v.length, 0)} lines`;
+        if (name === 'sample' && w === 360 && q.has('lines')) report.lines = r.said;
+        if (q.get('lines') === name && w === 360) report.lines = r.said;
+      }
+      await sleep(200);
+      check(`no page errors at ${w} x ${h}`, errors.length === 0, errors.join(' | '));
+      f.remove();
+    }
+    if (!q.has('nolive')) await live();
+  } catch (e) { check('harness', false, e && e.stack || e); }
+  // The same problem at many seeds is one problem.
+  const seen = new Map();
+  for (const p of report.problems) {
+    const k = `${p.data}|${p.size}|${p.card}|${p.what}|${p.text}`;
+    if (seen.has(k)) seen.get(k).seeds.push(p.seed); else seen.set(k, { ...p, seeds: [p.seed] });
+  }
+  report.problems = [...seen.values()].map(({ seed, ...p }) => p);
+  report.failed = report.checks.filter((c) => !c.pass).length;
+  report.ok = report.problems.length === 0 && report.failed === 0;
+  out.textContent = JSON.stringify(report, null, 1);
+  document.body.append(out);
+  document.documentElement.dataset.done = '1';
+}
+</script>

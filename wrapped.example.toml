@@ -1,0 +1,119 @@
+# Claude Wrapped configuration. Copy to wrapped.toml (git-ignored), or let `wrapped setup` write
+# one from what it finds. Every key is optional except each source's `kind`.
+
+# Your IANA time zone: Europe/Oslo, America/New_York, Asia/Tokyo... Hours and days are counted in it.
+tz = "UTC"
+
+# The year to wrap. Requests outside it are left out.
+year = 2026
+
+# Words that mark a path, project, title or account as work. Matching usage is still counted, but
+# shown only as one project called "Work": no titles, paths, branches or file names.
+work = []                      # e.g. ["acme", "client-x"]
+
+# What your Claude subscriptions cost a month in USD, for the "API value" card. 0 leaves it out.
+plan_usd_per_month = 0         # every AI plan you pay for, added up
+
+# A LiteLLM-style price table for models the built-in Claude list doesn't cover (other vendors):
+# https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json
+# Models with no price count as $0.
+prices = ""
+
+# ---------------------------------------------------------------------------------------------
+# Sources. One [[source]] per place data lives. `machine` groups sources by computer; `label` is
+# how that machine is shown. Add `ssh = "user@host"` to copy the path from another machine on each
+# refresh (key login, read-only there). Add `work = true` to count everything from it as work.
+#
+# kind = "claude-code"   Claude Code session logs: a folder of <project>/<session>.jsonl.
+#                        Covers the CLI, the IDE extensions, Claude Desktop's Code tab and the
+#                        Agent SDK. Default: ~/.claude/projects (or $CLAUDE_CONFIG_DIR/projects).
+# kind = "codex"         OpenAI Codex CLI and its IDE extension: ~/.codex/sessions
+# kind = "t3"            T3 Code's data folder (statev2.sqlite, usage-scan-cache-v*.json):
+#                        ~/.t3/userdata
+# kind = "claude-ai"     The claude.ai data export: the zip, or conversations.json from it.
+#                        Covers the web app, the desktop app's chats and the mobile apps.
+# kind = "requests"      Anything else, converted to one JSON object per request (AGENTS.md).
+# kind = "cliproxy"      CLIProxyAPI usage files written by a vps-dashboard style collector
+#                        (events.jsonl, limits-history.jsonl, offers.json).
+# ---------------------------------------------------------------------------------------------
+
+# This computer's Claude Code logs.
+[[source]]
+kind = "claude-code"
+machine = "laptop"
+label = "Laptop"
+path = "~/.claude/projects"
+
+# A second Claude Code profile on the same computer (CLAUDE_CONFIG_DIR=~/.claude-work).
+# [[source]]
+# kind = "claude-code"
+# machine = "laptop-work"
+# label = "Laptop (work)"
+# path = "~/.claude-work/projects"
+# work = true
+
+# The claude.ai export (Settings > Privacy > Export data; the link arrives by email).
+# [[source]]
+# kind = "claude-ai"
+# machine = "claude.ai"
+# label = "claude.ai"
+# path = "~/Downloads/data-2026-12-01-12-00-00.zip"
+
+# A server or VPS that runs Claude Code, read over SSH on each refresh.
+# [[source]]
+# kind = "claude-code"
+# machine = "server"
+# label = "Server"
+# ssh = "me@server.example.com"
+# path = "~/.claude/projects"
+
+# The other OS on a dual-boot machine, mounted read-only (see AGENTS.md).
+# [[source]]
+# kind = "claude-code"
+# machine = "windows"
+# label = "Windows"
+# path = "/mnt/windows/Users/me/.claude/projects"
+
+# Windows, from inside WSL.
+# [[source]]
+# kind = "claude-code"
+# machine = "windows"
+# label = "Windows"
+# path = "/mnt/c/Users/me/.claude/projects"
+
+# WSL, from Windows (run Claude Wrapped on Windows).
+# [[source]]
+# kind = "claude-code"
+# machine = "wsl"
+# label = "WSL"
+# path = '\\wsl$\Ubuntu\home\me\.claude\projects'
+
+# OpenAI Codex.
+# [[source]]
+# kind = "codex"
+# machine = "laptop"
+# label = "Laptop"
+# path = "~/.codex/sessions"
+
+# T3 Code.
+# [[source]]
+# kind = "t3"
+# machine = "laptop"
+# label = "Laptop"
+# path = "~/.t3/userdata"
+
+# API usage from the Anthropic Console, Cline, OpenRouter, Bedrock... converted to requests.jsonl.
+# [[source]]
+# kind = "requests"
+# machine = "api"
+# label = "API"
+# path = "~/claude-api-requests.jsonl"
+
+# Exports unpacked with `wrapped import <archive> <machine>` into data/import/<machine>/ are found
+# by themselves; they don't need a [[source]].
+
+[github]
+# Commits and pull requests for the GitHub card, through the gh CLI (gh auth login).
+enabled = true
+# Users and organisations whose repos count. Empty: your own repos only.
+# owners = ["me", "my-org"]

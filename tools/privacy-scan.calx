@@ -1,0 +1,118 @@
+// Checks what git would push for anything private: data files, emails, keys and tokens, account
+// ids, the work words from wrapped.toml, and any real thread title from
+// the local store. Exits 1 and lists what it found. The pre-push hook (.githooks/pre-push) runs it.
+//
+//   calx run tools/privacy-scan.calx
+import std.process.{Command, exit}
+import std.fs.{read, exists}
+import std.regex.{Regex}
+import std.sqlite.{Database}
+import std.toml
+
+// Work words from wrapped.toml: none of them may appear in what's pushed.
+fn work_words() -> List<String> {
+    var out: List<String> = []
+    let text = match read(String("wrapped.toml")) { ok(b) => String.from_utf8(b) ?? String(), err(_) => return out }
+    let doc = match toml.parse(text) { ok(d) => d, err(_) => return out }
+    if let w = doc.get(String("work")) {
+        var i: usize = 0
+        while i < w.len() {
+            if let s = (w.at(i) ?? toml.Toml.Bool(false)).as_str() {
+                if s.len() >= 3 {
+                    out.push(s.to_lower_root())
+                }
+            }
+            i += 1
+        }
+    }
+    return out
+}
+
+fn tracked() -> List<String> {
+    let out = match Command.new(String("git")).args(["ls-files", "--cached"]).read() { ok(o) => o, err(_) => String() }
+    var files: List<String> = []
+    for l in out.lines() {
+        if not l.is_empty() {
+            files.push(l.copy())
+        }
+    }
+    return files
+}
+
+// Real thread titles from the store, long enough not to match by chance.
+fn titles() -> List<String> {
+    var out: List<String> = []
+    if not exists(String("data/store.sqlite")) {
+        return out
+    }
+    let db = match Database.open_read(String("data/store.sqlite")) {
+        ok(d) => d,
+        err(_) => return out,
+    }
+    let rows = match db.query(String("SELECT DISTINCT title FROM thread WHERE length(title) >= 16 UNION SELECT DISTINCT title FROM session WHERE length(title) >= 16")) {
+        ok(r) => r,
+        err(_) => return out,
+    }
+    for r in rows {
+        out.push(r[0].as_text() ?? String())
+    }
+    return out
+}
+
+fn main() {
+    var email = Regex.new(String(#"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"#))!
+    var secret = Regex.new(String(#"(sk-ant-[A-Za-z0-9_-]{8,}|gh[opsu]_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY|\b[0-9a-f]{16}\b)"#))!
+    let real_titles = titles()
+    let words = work_words()
+    var problems: List<String> = []
+    for f in tracked() {
+        let low = f.to_lower_root()
+        if low.starts_with("data/") or low.starts_with("exports/") or low.ends_with(".sqlite") or low.ends_with(".key") or low.ends_with(".env") or (low.ends_with(".jsonl") and not low.starts_with("sample/")) or (low.contains("wrapped.json") and not low.starts_with("sample/")) {
+            problems.push("{f}: data file")
+            continue
+        }
+        let bytes = match read(f.copy()) {
+            ok(b) => b,
+            err(_) => continue,
+        }
+        if bytes.contains(0u8) {
+            continue    // binary: images are made from the sample
+        }
+        let text = String.from_utf8(bytes) ?? String()
+        for m in email.find_all(text.copy()) {
+            let addr = m.text.to_lower_root()
+            if addr.ends_with("example.com") or addr.ends_with("@anthropic.com") or addr.contains("noreply") or addr.ends_with(".svg") or addr.ends_with(".png") {
+                continue
+            }
+            problems.push("{f}: email address {m.text}")
+        }
+        for m in secret.find_all(text.copy()) {
+            // An account id is hex with letters in it; sixteen plain digits are just a number.
+            if m.text.len() == 16 and i64.parse(m.text.copy()) != none {
+                continue
+            }
+            problems.push("{f}: looks like a key, token or account id ({m.text[..8]}...)")
+        }
+        let low_text = text.to_lower_root()
+        for w in words {
+            if low_text.contains(w.copy()) {
+                problems.push("{f}: has a work word from wrapped.toml")
+            }
+        }
+        for t in real_titles {
+            if text.contains(t.copy()) {
+                problems.push("{f}: has a real thread title")
+                break
+            }
+        }
+    }
+    if problems.is_empty() {
+        println("privacy scan: clean")
+        return
+    }
+    for p in problems {
+        eprintln(p)
+    }
+    eprintln("privacy scan: {problems.len()} problems; nothing was pushed")
+    exit(1)
+}

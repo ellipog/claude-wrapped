@@ -1,0 +1,146 @@
+// A picture of a WAV, for looking at a sound when there is no way to hear it: the level of each
+// 5 ms as a bar on top, and under it a spectrogram from 40 Hz up on a log scale, 80 dB deep, with
+// a line at every C from 64 Hz and a tick every 100 ms.
+//
+//   calx run --release tools/sound/spectro.calx -- docs/sound/type.wav /tmp/type.png
+//   calx run --release tools/sound/spectro.calx -- docs/sound/arc.wav /tmp/arc.png 9     the first 9 seconds
+import std.env.{args}
+import std.image.{Color, Image, Kind}
+import std.math.{PI, cos, sin, log10, pow}
+import std.wave.{Wave}
+
+fn fft(re: mut List<f64>, im: mut List<f64>) {
+    let n = re.len()
+    var j: usize = 0
+    for i in 1usize..n {
+        var bit = n >> 1
+        while j & bit != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j {
+            let a = re[i]
+            re[i] = re[j]
+            re[j] = a
+            let b = im[i]
+            im[i] = im[j]
+            im[j] = b
+        }
+    }
+    var len: usize = 2
+    while len <= n {
+        let ang = -2.0 * PI / f64.nearest(len)
+        let wr = cos(ang)
+        let wi = sin(ang)
+        var i: usize = 0
+        while i < n {
+            var cr = 1.0
+            var ci = 0.0
+            for k in 0usize..len / 2 {
+                let ur = re[i + k]
+                let ui = im[i + k]
+                let vr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci
+                let vi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr
+                re[i + k] = ur + vr
+                im[i + k] = ui + vi
+                re[i + k + len / 2] = ur - vr
+                im[i + k + len / 2] = ui - vi
+                let nr = cr * wr - ci * wi
+                ci = cr * wi + ci * wr
+                cr = nr
+            }
+            i += len
+        }
+        len = len << 1
+    }
+}
+
+fn byte(v: f64) -> u8 {
+    return u8.wrap(i32.saturate(v.max(0.0).min(255.0)))
+}
+
+fn main() ! Error {
+    let a = args()
+    let w = try Wave.open(a[0].copy())
+    let x = w.samples_f32()
+    let sr = f64(w.rate)
+    var limit = f64.nearest(x.len()) / sr
+    if a.len() > 2 {
+        limit = limit.min(f64.parse(a[2]) ?? limit)
+    }
+    let n = usize.wrap(i64.saturate(limit * sr))
+    let size: usize = 2048
+    let hop = usize.wrap(i64.saturate(sr * 0.005))
+    let cols = (n / hop).max(1)
+    let rows: usize = 300
+    let top: usize = 60
+    var im = Image.new(cols, rows + top, Kind.Rgb, Color.rgb(8, 6, 20))
+    let lo = 40.0
+    let hi = sr / 2.0
+    for c in 0usize..cols {
+        var re: List<f64> = []
+        var imag: List<f64> = []
+        re.reserve(size)
+        imag.reserve(size)
+        var peak = 0.0
+        for i in 0usize..size {
+            let at = c * hop + i
+            var v = 0.0
+            if at >= size / 2 and at - size / 2 < n {
+                v = f64(x[at - size / 2])
+            }
+            if i >= size / 2 - hop / 2 and i < size / 2 + hop / 2 {
+                peak = peak.max(v.abs())
+            }
+            re.push(v * (0.5 - 0.5 * cos(2.0 * PI * f64.nearest(i) / f64.nearest(size))))
+            imag.push(0.0)
+        }
+        fft(mut re, mut imag)
+        // The waveform strip: the peak of this column, in dB, as a bar.
+        let pdb = 20.0 * log10(peak.max(1.0e-6))
+        let bar = usize.wrap(i64.saturate(((pdb + 60.0) / 60.0).max(0.0).min(1.0) * f64.nearest(top - 4)))
+        for y in 0usize..bar {
+            im.set(c, top - 3 - y, Color.rgb(180, 241, 60))
+        }
+        for r in 0usize..rows {
+            let f0 = lo * pow(hi / lo, f64.nearest(r) / f64.nearest(rows))
+            let f1 = lo * pow(hi / lo, f64.nearest(r + 1) / f64.nearest(rows))
+            let b0 = usize.wrap(i64.saturate(f0 * f64.nearest(size) / sr)).max(1)
+            let b1 = usize.wrap(i64.saturate(f1 * f64.nearest(size) / sr)).max(b0 + 1).min(size / 2)
+            var m = 0.0
+            for k in b0..b1 {
+                m = m.max(re[k] * re[k] + imag[k] * imag[k])
+            }
+            // 0 dB here is a full-scale sine; show 80 dB of range.
+            let level = 10.0 * log10((m / (f64.nearest(size) * f64.nearest(size) / 16.0)).max(1.0e-20))
+            let v = ((level + 84.0) / 80.0).max(0.0).min(1.0)
+            let col = Color.rgb(byte(pow(v, 1.5) * 300.0), byte(pow(v, 0.9) * 230.0), byte(40.0 + pow(v, 0.5) * 150.0 - pow(v, 3.0) * 120.0))
+            if v > 0.02 {
+                im.set(c, top + rows - 1 - r, col)
+            }
+        }
+    }
+    // Octave lines at each C from C2 (64 Hz), and a tick every 100 ms.
+    var f = 64.0
+    while f < hi {
+        let r = usize.wrap(i64.saturate(f64.nearest(rows) * log10(f / lo) / log10(hi / lo)))
+        if r < rows {
+            var cx: usize = 0
+            while cx < cols {
+                im.set(cx, top + rows - 1 - r, Color.rgb(90, 80, 140))
+                cx += 6
+            }
+        }
+        f = f * 2.0
+    }
+    var t: usize = 0
+    while t * 20 < cols {
+        for y in 0usize..4 {
+            im.set(t * 20, top + rows - 1 - y, Color.rgb(242, 238, 227))
+        }
+        t += 1
+    }
+    try im.save(a[1].copy())
+    println("{a[1]}: {cols} x {rows + top}, {limit:.2} s, lines at each C from 64 Hz, ticks every 100 ms")
+}

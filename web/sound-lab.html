@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0B0918">
+<meta name="robots" content="noindex, nofollow">
+<title>Sound lab</title>
+<link rel="stylesheet" href="css/base.css">
+<style>
+  body { padding: 24px 24px 96px; }
+  main { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 36px; }
+  header { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; position: sticky; top: 0; z-index: 2; background: var(--void); padding: 12px 0 9px; border-bottom: 3px solid var(--line); }
+  h1 { font: calc(3 * var(--jm))/.82 var(--display); font-weight: 400; color: var(--tone); }
+  h2 { font: calc(2 * var(--jm))/.86 var(--display); font-weight: 400; color: var(--tone); padding-bottom: 9px; }
+  h3 { font: 11px/14px var(--text); font-weight: 400; color: var(--mute); padding: 12px 0 6px; }
+  :root { --tone: var(--lime); }
+  .row { display: flex; flex-wrap: wrap; gap: 9px; }
+  .btn { padding: 8px 12px 6px; }
+  .btn[aria-pressed="true"], .btn[aria-checked="true"] { background: var(--tone); border-color: var(--tone); color: var(--void); }
+  .btn.is-hit { background: var(--bone); border-color: var(--bone); color: var(--void); }
+  .btn:disabled { color: var(--line); cursor: default; }
+  .scene { color: var(--c); }
+  .scene[aria-checked="true"] { background: var(--c); border-color: var(--c); }
+  .scene small { font-size: 11px; opacity: .8; margin-left: 6px; }
+  .meter { display: flex; align-items: center; gap: 12px; font: 11px/14px var(--text); color: var(--mute); }
+  .meter canvas { image-rendering: pixelated; width: 180px; height: 18px; }
+  .meter output { min-width: 66px; text-align: right; color: var(--bone); }
+  .opts { display: flex; flex-wrap: wrap; gap: 9px 24px; padding-top: 12px; }
+  .opts > div { display: flex; align-items: center; gap: 9px; font: 11px/14px var(--text); color: var(--mute); }
+  .scope { image-rendering: pixelated; width: 100%; height: 96px; background: var(--ink); display: block; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Sound lab</h1>
+    <div class="meter"><span id="state">Baking</span><canvas id="meter" width="60" height="6"></canvas><output id="peak">-∞ dB</output></div>
+  </header>
+
+  <section>
+    <h2>Scene</h2>
+    <div class="row" id="scenes" role="radiogroup" aria-label="Scene"></div>
+    <div class="opts">
+      <div>Bed <button class="btn" type="button" id="bed" aria-pressed="true">On</button></div>
+      <div>Bed alone <button class="btn" type="button" id="solo" aria-pressed="false">Off</button></div>
+      <div>Reduced motion <button class="btn" type="button" id="calm" aria-pressed="false">Off</button></div>
+      <div>Paused <button class="btn" type="button" id="hold" aria-pressed="false">Off</button></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Cards</h2>
+    <div class="row" id="cards"></div>
+  </section>
+
+  <section>
+    <h2>Sounds</h2>
+    <div id="sounds"></div>
+  </section>
+
+  <section>
+    <h2>Instruments</h2>
+    <div class="row" id="instruments"></div>
+  </section>
+
+  <section>
+    <h2>Output</h2>
+    <canvas class="scope" id="scope" width="260" height="32"></canvas>
+  </section>
+</main>
+
+<script type="module">
+import { Bank } from './js/audio/bank.js';
+import { Engine } from './js/audio/engine.js';
+import { SCORES } from './js/audio/scores.js';
+import { INSTRUMENTS } from './js/audio/voices.js';
+import { CARDS } from './js/audio/demo.js';
+import { KEYS, RAMPS, deg } from './js/audio/tuning.js';
+import { dB } from './js/audio/dsp.js';
+
+const COLOUR = { slick: '#B4F13C', aurora: '#EEFFC2', bloom: '#FF5FA8', ice: '#5EE6DA', ember: '#FF8A3D' };
+const GROUPS = [
+  ['Motif', ['intro', 'on', 'off', 'outro', 'door']],
+  ['Moving between cards', ['next', 'back', 'flip', 'arrive', 'cut']],
+  ['A number counting', ['tick', 'rise', 'sum']],
+  ['Hits', ['slam', 'reveal', 'peak', 'blink']],
+  ['The guess', ['right', 'wrong']],
+  ['Things landing', ['step', 'plate', 'node', 'scan']],
+  ['The type card', ['flicker', 'letter', 'type', 'axis']],
+  ['Controls', ['pause', 'resume', 'hold', 'release', 'swatch', 'save']],
+  ['Reduced motion', ['revealSoft', 'typeSoft']],
+];
+// The card a sound belongs to, where its notes depend on it.
+const HOME = { step: 'projects', plate: 'records', node: 'firsts', letter: 'type', flicker: 'type', axis: 'type', type: 'type', typeSoft: 'type', swatch: 'share', save: 'share', right: 'model', wrong: 'model', reveal: 'model' };
+
+const $ = (id) => document.getElementById(id);
+const bank = new Bank();
+// How many of each of these a card has: the next press after the last starts again.
+const RUN = { letter: 4, axis: 4, step: 4, plate: 3, node: 6 };
+let ctx = null, engine = null, ear = null, ramp = 'slick', card = '', bed = true, calm = false, held = false, solo = false, ticks = 0, bedLevel = 1;
+
+const make = (parent, label, cls = '') => { const b = document.createElement('button'); b.type = 'button'; b.className = 'btn ' + cls; b.textContent = label; b.disabled = true; parent.append(b); return b; };
+const flash = (b) => { b.classList.add('is-hit'); setTimeout(() => b.classList.remove('is-hit'), 120); };
+
+// The context can only start inside a click, so it is made by the first button pressed.
+function start() {
+  if (!ctx) {
+    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    ear = ctx.createAnalyser(); ear.fftSize = 2048;
+  }
+  if (ctx.state !== 'running') ctx.resume();
+  if (!engine) {
+    engine = new Engine(ctx, bank, { seed: (Math.random() * 2 ** 32) >>> 0, reduced: calm, bed });
+    engine.out.connect(ear);
+    bedLevel = engine.bedOut.gain.value;
+    engine.scene(ramp, card);
+    if (held) engine.hold(true);
+    solo = false; paint();
+  }
+  return engine;
+}
+// Options that the engine takes when it is made: throw it away and the next press makes another.
+function remake() { if (engine) { const old = engine; old.close(); old.fade(0); setTimeout(() => old.out.disconnect(), 400); engine = null; } }
+
+function paint() {
+  for (const b of $('scenes').children) b.setAttribute('aria-checked', String(b.dataset.ramp === ramp));
+  for (const [id, v] of [['bed', bed], ['calm', calm], ['hold', held], ['solo', solo]]) { $(id).setAttribute('aria-pressed', String(v)); $(id).textContent = v ? 'On' : 'Off'; }
+  document.documentElement.style.setProperty('--tone', COLOUR[ramp]);
+}
+
+for (const r of RAMPS) {
+  const b = make($('scenes'), '', 'scene');
+  b.setAttribute('role', 'radio'); b.dataset.ramp = r; b.style.setProperty('--c', COLOUR[r]);
+  b.innerHTML = `${r[0].toUpperCase()}${r.slice(1)}<small>${KEYS[r].name}</small>`;
+  b.addEventListener('click', () => { ramp = r; card = ''; start().scene(r, ''); paint(); });
+}
+
+$('bed').addEventListener('click', () => { bed = !bed; remake(); start(); paint(); });
+$('calm').addEventListener('click', () => { calm = !calm; remake(); start(); paint(); });
+$('hold').addEventListener('click', () => { held = !held; const e = start(); e.play(held ? 'pause' : 'resume'); e.hold(held); paint(); });
+// Mutes everything but the bed and turns it up 18 dB, to hear a loop on its own.
+$('solo').addEventListener('click', () => { const e = start(); solo = !solo; e.dry.card.gain.value = e.dry.ui.gain.value = solo ? 0 : 1; e.bedOut.gain.value = bedLevel * (solo ? dB(18) : 1); paint(); });
+
+for (const c of CARDS) {
+  const b = make($('cards'), c.label);
+  b.addEventListener('click', () => {
+    const e = start();
+    // The scene first, for its pad and bed, then the card's own events on the audio clock.
+    ramp = c.ramp; card = c.id; paint();
+    e.scene(c.ramp, '');
+    e.enter(c.ramp, c.id);
+    e.counts = {};
+    const t0 = ctx.currentTime + 0.08;
+    for (const [t, name, arg] of c.list) e.play(name, arg, t0 + t);
+    flash(b);
+  });
+}
+
+for (const [title, names] of GROUPS) {
+  const h = document.createElement('h3'); h.textContent = title;
+  const row = document.createElement('div'); row.className = 'row';
+  $('sounds').append(h, row);
+  for (const name of names) {
+    const b = make(row, SCORES[name].label);
+    b.addEventListener('click', () => {
+      const e = start();
+      if (HOME[name] && e.card !== HOME[name]) { e.enter(ramp, HOME[name]); e.counts = {}; }
+      if (RUN[name] && (e.counts[name] || 0) >= RUN[name]) e.counts[name] = 0;
+      if (name === 'arrive') { e.play('arrive'); flash(b); return; }
+      // A count grain on its own steps through the count; the wipes start from a random side.
+      const arg = name === 'tick' ? (ticks++ % 12) / 12 : name === 'next' || name === 'back' ? Math.random() : undefined;
+      if (name === 'tick') e.lastAt.tick = -1;
+      e.play(name, arg);
+      flash(b);
+    });
+  }
+}
+
+// Each instrument on its own: five notes up the scene's scale.
+for (const name of Object.keys(INSTRUMENTS)) {
+  const spec = INSTRUMENTS[name], pitched = spec.bases.length > 1;
+  const b = make($('instruments'), name);
+  b.addEventListener('click', () => {
+    const e = start(), key = KEYS[ramp], lo = spec.bases[0], t0 = ctx.currentTime + 0.03;
+    const S = e.scoreApi({ room: 0.15, hall: name === 'glass' || name === 'pad' ? 0.2 : 0, group: 'ui', trim: 0 }, t0);
+    if (!pitched) { S.note(name, spec.bases[0] * (name === 'sub' ? key.root / 256 : 1), {}); flash(b); return; }
+    let d = 0;
+    while (deg(key, d) < lo * 0.95) d++;
+    const steps = name === 'pad' ? [0, 3] : [0, 2, 3, 5, 7];
+    steps.forEach((s, i) => S.note(name, deg(key, d + s + (name === 'tick' || name === 'pix' ? 5 : 0)), { at: i * (name === 'tick' ? 0.09 : name === 'pad' ? 0.5 : 0.22) }));
+    flash(b);
+  });
+}
+
+// The meter and the scope, drawn in cells like everything else.
+const meter = $('meter').getContext('2d'), scope = $('scope').getContext('2d'), buf = new Float32Array(2048);
+let hold = 0;
+function draw() {
+  requestAnimationFrame(draw);
+  if (ear) ear.getFloatTimeDomainData(buf);
+  let p = 0;
+  for (const v of buf) p = Math.max(p, Math.abs(v));
+  hold = Math.max(p, hold * 0.93);
+  const db = hold > 1e-5 ? 20 * Math.log10(hold) : -Infinity, lit = Math.round(Math.max(0, Math.min(1, (db + 54) / 54)) * 30);
+  meter.clearRect(0, 0, 60, 6);
+  for (let i = 0; i < 30; i++) { meter.fillStyle = i < lit ? (i > 26 ? '#FF6B6B' : i > 21 ? '#FF8A3D' : COLOUR[ramp]) : '#2A2550'; meter.fillRect(i * 2, 0, 1, 6); }
+  $('peak').textContent = Number.isFinite(db) ? `${db.toFixed(1)} dB` : '-∞ dB';
+  scope.clearRect(0, 0, 260, 32);
+  scope.fillStyle = COLOUR[ramp];
+  for (let x = 0; x < 260; x++) {
+    let lo = 1, hi = -1;
+    for (let i = Math.floor((x * 2048) / 260); i < Math.floor(((x + 1) * 2048) / 260); i++) { lo = Math.min(lo, buf[i]); hi = Math.max(hi, buf[i]); }
+    const a = Math.round(16 - hi * 30), b = Math.round(16 - lo * 30);
+    scope.fillRect(x, Math.max(0, a), 1, Math.max(1, Math.min(32, b) - Math.max(0, a)));
+  }
+}
+draw();
+paint();
+
+bank.all(ramp, (name) => { $('state').textContent = `Baking ${name.replace('bed:', '')}`; }).then(() => {
+  $('state').textContent = `Baked in ${Math.round(bank.ms)} ms`;
+  for (const b of document.querySelectorAll('button')) b.disabled = false;
+  document.documentElement.dataset.ready = '1';
+}, (err) => { $('state').textContent = 'Could not bake'; console.error(err); });
+</script>
+</body>
+</html>

@@ -1,0 +1,35 @@
+// Serves the front end (web/) and the data. Only web/, the sample and data/wrapped.json are
+// reachable: nothing else under data/ is served. It listens on 127.0.0.1 unless --bind gives
+// another address, such as this machine's Tailscale address for the phone.
+import std.http.server.{Server, Response, from_dir}
+import std.fs.{read, exists}
+
+fn file_response(path: String, kind: str) -> Response {
+    if not exists(path.copy()) {
+        return Response.error(404, "{path} isn't there yet; run wrapped refresh")
+    }
+    let body = match read(path.copy()) {
+        ok(b) => b,
+        err(_) => return Response.error(500, "can't read {path}"),
+    }
+    return Response.new(200, String(kind), body).with_header(String("Cache-Control"), String("no-store"))
+}
+
+pub fn serve(port: u16, bind: String) ! Error {
+    var server = try Server.listen(port, bind.copy())
+    println("Claude Wrapped on {server.url()}  (dashboard: {server.url()}#/dashboard, sample: {server.url()}?sample)")
+    loop {
+        if let req = server.next() {
+            let p = req.path.copy()
+            if p == "/api/wrapped.json" {
+                server.respond(req, file_response(String("data/wrapped.json"), "application/json"))
+            } else if p == "/sample/wrapped.sample.json" {
+                server.respond(req, file_response(String("sample/wrapped.sample.json"), "application/json"))
+            } else if p == "/web" or p.starts_with("/web/") {
+                server.respond(req, Response.redirect("/{p.trim_prefix("/web").trim_prefix("/")}"))
+            } else {
+                server.respond(req, from_dir(String("web"), req))
+            }
+        }
+    }
+}

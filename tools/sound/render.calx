@@ -1,0 +1,469 @@
+// Renders every sound of the story to docs/sound/ and measures it. tools/sound/render.html does
+// the rendering in headless Chromium, through the engine the story uses; this drives it over the
+// DevTools protocol, writes the WAVs with std.wave, reads them back and checks them.
+//
+//   calx serve . --port 8789                  from the repo root, in another terminal
+//   calx run --release tools/sound/render.calx          everything, arc included (about 3 minutes)
+//   calx run --release tools/sound/render.calx -- quick     no arc
+//   calx run --release tools/sound/render.calx -- bake      only bake and report the samples
+//   calx run --release tools/sound/render.calx -- live      the story with sound on, listened to
+import std.env.{args}
+import std.fs.{make_dir_all}
+import std.http.{fetch}
+import std.http.websocket.{Message, WebSocket, connect}
+import std.json
+import std.json.{Json}
+import std.process.{Command, Stdio, exit}
+import std.thread
+import std.bytes.{from_base64}
+import std.wave.{Wave}
+import std.math.{PI, cos, sin, log10}
+
+// The value of a JavaScript expression in the page, as text. A promise is waited for.
+fn eval(ws: WebSocket, id: i64, expression: String, wait_ms: u32) -> String ! Error {
+    var ask = String(#"{"id":"#)
+    ask.push_str("{id}")
+    ask.push_str(#","method":"Runtime.evaluate","params":{"returnByValue":true,"awaitPromise":true,"expression":"#)
+    ask.push_str("{Json.Str(expression.copy())}")
+    ask.push_str(#"}}"#)
+    try ws.send_text(ask)
+    while let Message.Text(t) = try ws.receive(wait_ms) {
+        let reply = try json.parse(t)
+        if (reply.get("id") ?? Json.Null).as_i64() == some(id) {
+            if let problem = reply.pointer("/result/exceptionDetails/exception/description") {
+                fail "the page threw on {expression}: {problem.as_str() ?? String()}"
+            }
+            return (reply.pointer("/result/result/value") ?? Json.Null).as_str() ?? String()
+        }
+    }
+    fail "no answer to {expression}"
+}
+
+fn db(v: f64) -> f64 {
+    if v < 1.0e-9 {
+        return -180.0
+    }
+    return 20.0 * log10(v)
+}
+
+// A float as a count or an index: never below zero.
+fn whole(v: f64) -> usize {
+    return usize.wrap(i64.saturate(v.max(0.0)))
+}
+
+fn num(v: Json, name: str) -> f64 {
+    return (v.get(name) ?? Json.Null).as_f64() ?? 0.0
+}
+
+fn text(v: Json, name: str) -> String {
+    return (v.get(name) ?? Json.Null).as_str() ?? String()
+}
+
+// An in-place FFT of 2^k points.
+fn fft(re: mut List<f64>, im: mut List<f64>) {
+    let n = re.len()
+    var j: usize = 0
+    for i in 1usize..n {
+        var bit = n >> 1
+        while j & bit != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j {
+            let a = re[i]
+            re[i] = re[j]
+            re[j] = a
+            let b = im[i]
+            im[i] = im[j]
+            im[j] = b
+        }
+    }
+    var len: usize = 2
+    while len <= n {
+        let ang = -2.0 * PI / f64.nearest(len)
+        let wr = cos(ang)
+        let wi = sin(ang)
+        var i: usize = 0
+        while i < n {
+            var cr = 1.0
+            var ci = 0.0
+            for k in 0usize..len / 2 {
+                let ur = re[i + k]
+                let ui = im[i + k]
+                let vr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci
+                let vi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr
+                re[i + k] = ur + vr
+                im[i + k] = ui + vi
+                re[i + k + len / 2] = ur - vr
+                im[i + k + len / 2] = ui - vi
+                let nr = cr * wr - ci * wi
+                ci = cr * wi + ci * wr
+                cr = nr
+            }
+            i += len
+        }
+        len = len << 1
+    }
+}
+
+struct Check {
+    seconds: f64
+    peak: f64
+    rms: f64
+    dc: f64
+    head: f64
+    tail: f64
+    clipped: usize
+    low: f64
+    body: f64
+    presence: f64
+    air: f64
+    late: f64
+    missed: usize
+}
+
+// Reads a WAV back and measures it. `beats` are the milliseconds at which a hit must start.
+fn check(path: String, beats: List<f64>) -> Check ! Error {
+    let w = try Wave.open(path)
+    let x = w.samples_f32()
+    let n = x.len()
+    let sr = f64(w.rate)
+    var peak = 0.0
+    var sum = 0.0
+    var dc = 0.0
+    var clipped: usize = 0
+    for s in x {
+        let v = f64(s)
+        peak = peak.max(v.abs())
+        sum += v * v
+        dc += v
+        if v.abs() >= 0.99996 {
+            clipped += 1
+        }
+    }
+    // The first and last 2 ms: a file that starts or ends away from zero clicks.
+    let edge = whole(sr * 0.002).min(n)
+    var head = 0.0
+    var tail = 0.0
+    for i in 0usize..edge {
+        head = head.max(f64(x[i]).abs())
+        tail = tail.max(f64(x[n - 1 - i]).abs())
+    }
+
+    // Where the energy sits: the share below 200 Hz, to 2 kHz, to 6 kHz and above.
+    let size: usize = 4096
+    var bands = [0.0, 0.0, 0.0, 0.0]
+    var at: usize = 0
+    while at + size <= n {
+        var re: List<f64> = []
+        var im: List<f64> = []
+        re.reserve(size)
+        im.reserve(size)
+        for i in 0usize..size {
+            let win = 0.5 - 0.5 * cos(2.0 * PI * f64.nearest(i) / f64.nearest(size))
+            re.push(f64(x[at + i]) * win)
+            im.push(0.0)
+        }
+        fft(mut re, mut im)
+        for k in 1usize..size / 2 {
+            let hz = f64.nearest(k) * sr / f64.nearest(size)
+            let p = re[k] * re[k] + im[k] * im[k]
+            if hz < 200.0 {
+                bands[0] += p
+            } else if hz < 2000.0 {
+                bands[1] += p
+            } else if hz < 6000.0 {
+                bands[2] += p
+            } else {
+                bands[3] += p
+            }
+        }
+        at += size / 2
+    }
+    let all = (bands[0] + bands[1] + bands[2] + bands[3]).max(1.0e-30)
+
+    // Each beat: the level in the 25 ms after it against the 25 ms before, and how long after the
+    // beat the sound takes to reach a quarter of its level there.
+    var late = 0.0
+    var missed: usize = 0
+    let span = whole(sr * 0.025)
+    for b in beats {
+        let i0 = whole(b * sr / 1000.0)
+        if i0 + span * 2 >= n or i0 < span {
+            missed += 1
+            continue
+        }
+        var after = 0.0
+        var before = 0.0
+        var top = 0.0
+        for i in 0usize..span {
+            after += f64(x[i0 + i]) * f64(x[i0 + i])
+            before += f64(x[i0 - span + i]) * f64(x[i0 - span + i])
+            top = top.max(f64(x[i0 + i]).abs())
+        }
+        if after < before * 1.3 or top < 0.002 {
+            missed += 1
+            continue
+        }
+        // Whatever was still ringing just before the beat doesn't count as its start.
+        var floor = top * 0.25
+        for i in span / 2..span - whole(sr * 0.001) {
+            floor = floor.max(f64(x[i0 - span + i]).abs() * 1.4)
+        }
+        var first = i0 - whole(sr * 0.001)
+        while first < i0 + span and f64(x[first]).abs() < floor {
+            first += 1
+        }
+        let off = (f64.nearest(first) - f64.nearest(i0)) * 1000.0 / sr
+        if off.abs() > late.abs() {
+            late = off
+        }
+    }
+
+    return Check {
+        seconds: f64.nearest(n) / sr, peak: db(peak), rms: db((sum / f64.nearest(n.max(1))).sqrt()), dc: dc / f64.nearest(n.max(1)),
+        head: db(head), tail: db(tail), clipped: clipped,
+        low: bands[0] / all, body: bands[1] / all, presence: bands[2] / all, air: bands[3] / all, late: late, missed: missed,
+    }
+}
+
+// Pulls the PCM the page is holding and writes it as a 16-bit mono WAV.
+fn save(ws: WebSocket, id: mut i64, info: Json, dir: String) -> String ! Error {
+    let total = whole(num(info, "bytes"))
+    let size: usize = 180000
+    var frames: List<u8> = []
+    frames.reserve(total)
+    var part: usize = 0
+    while part * size < total {
+        id += 1
+        let b64 = try eval(ws, id, "cw.chunk({part}, {size})", 30000)
+        frames.extend(from_base64(b64) ?? List<u8>())
+        part += 1
+    }
+    if frames.len() != total {
+        fail "{text(info, "file")}: got {frames.len()} of {total} bytes"
+    }
+    let path = "{dir}/{text(info, "file")}.wav"
+    try Wave.new(1, u32.wrap(i64.saturate(num(info, "sr"))), 2, frames).save(path.copy())
+    return path
+}
+
+fn beats_of(info: Json) -> List<f64> {
+    var out: List<f64> = []
+    let b = info.get("beats") ?? Json.Null
+    for i in 0usize..b.len() {
+        out.push((b.at(i) ?? Json.Null).as_f64() ?? 0.0)
+    }
+    return out
+}
+
+fn row(name: String, info: Json, c: Check, beats: usize) -> usize {
+    var notes = String()
+    var bad: usize = 0
+    if c.clipped > 0 or num(info, "clipped") > 0.0 {
+        notes.push_str(" CLIPPED")
+        bad += 1
+    }
+    if c.dc.abs() > 0.001 {
+        notes.push_str(" DC")
+        bad += 1
+    }
+    if c.head > -50.0 {
+        notes.push_str(" HEAD")
+        bad += 1
+    }
+    if c.tail > -50.0 {
+        notes.push_str(" TAIL")
+        bad += 1
+    }
+    if c.missed > 0 {
+        notes.push_str(" {c.missed} BEATS MISSED")
+        bad += 1
+    }
+    if beats > 0 and c.late.abs() > 12.0 {
+        notes.push_str(" LATE")
+        bad += 1
+    }
+    var timing = String("      ")
+    if beats > 0 {
+        timing = "{c.late:>+6.1}"
+    }
+    println("{name:<18} {c.seconds:>5.2} {c.peak:>6.1} {c.rms:>6.1} {num(info, "lmax"):>6.1} {num(info, "lint"):>6.1} {c.head:>6.0} {c.tail:>6.0} {c.low * 100.0:>4.0} {c.body * 100.0:>4.0} {c.presence * 100.0:>4.0} {c.air * 100.0:>4.0} {timing}{notes}")
+    return bad
+}
+
+fn main() ! Error {
+    let a = args()
+    var mode = String("all")
+    if a.len() > 0 {
+        mode = a[0].copy()
+    }
+    let base = String("http://127.0.0.1:8789")
+    let dir = String("docs/sound")
+    try make_dir_all(dir.copy())
+    let port = 9334
+    let browser = try Command.new(String("chromium")).args([
+        String("--headless"), String("--no-sandbox"), String("--hide-scrollbars"), String("--enable-unsafe-swiftshader"),
+        String("--autoplay-policy=no-user-gesture-required"), String("--window-size=500,900"),
+        "--remote-debugging-port={port}", "{base}/tools/sound/render.html",
+    ]).stdout(Stdio.Null).stderr(Stdio.Null).spawn()
+
+    var socket = String()
+    for _ in 0..100 {
+        unsafe { thread.sleep(200000000) }
+        match fetch("http://127.0.0.1:{port}/json/list", timeout_ms: 2000) {
+            ok(resp) => {
+                let tabs = match json.parse(String.from_utf8(resp.body) ?? String()) {
+                    ok(v) => v,
+                    err(_) => Json.Null,
+                }
+                for i in 0..tabs.len() {
+                    let tab = tabs.at(i) ?? Json.Null
+                    if text(tab, "url").contains("render.html") {
+                        socket = text(tab, "webSocketDebuggerUrl")
+                    }
+                }
+            },
+            err(_) => {},
+        }
+        if not socket.is_empty() {
+            break
+        }
+    }
+    if socket.is_empty() {
+        browser.kill()
+        fail "chromium didn't open the page (is `calx serve . --port 8789` running?)"
+    }
+    let ws = try connect(socket.copy())
+    var id: i64 = 1
+    var up = false
+    for _ in 0..50 {
+        id += 1
+        if (try eval(ws, id, String("String(!!window.cw?.ready)"), 10000)) == "true" {
+            up = true
+            break
+        }
+        unsafe { thread.sleep(200000000) }
+    }
+    if not up {
+        browser.kill()
+        fail "the render page didn't load"
+    }
+
+    var bad: usize = 0
+    id += 1
+    let baked = match eval(ws, id, String("cw.bake()"), 120000) {
+        ok(t) => try json.parse(t),
+        err(e) => {
+            browser.kill()
+            fail "{e}"
+        },
+    }
+    println("baked in {num(baked, "ms"):.0} ms, {num(baked, "bytes") / 1048576.0:.1} MB of samples")
+    println("{"instrument":<10} {"notes":>5} {"secs":>6} {"target":>6} {"lmax lo":>8} {"lmax hi":>8} {"peak":>6} {"head":>6} {"tail":>6} {"cents":>6}")
+    let rows = baked.get("rows") ?? Json.Null
+    for i in 0usize..rows.len() {
+        let r = rows.at(i) ?? Json.Null
+        // How far the worst note of a pitched instrument is from the pitch it was asked for.
+        var cents = String("      ")
+        if (r.get("tuned") ?? Json.Null).as_bool() ?? false {
+            cents = "{num(r, "cents"):>+6.1}"
+        }
+        println("{text(r, "name"):<10} {num(r, "notes"):>5.0} {num(r, "seconds"):>6.1} {num(r, "target"):>6.0} {num(r, "lmaxLo"):>8.1} {num(r, "lmaxHi"):>8.1} {num(r, "peak"):>6.1} {num(r, "head"):>6.0} {num(r, "tail"):>6.0} {cents}")
+        // A note has to be within 6 cents. The count grain rings for about 10 ms, too short for
+        // an FFT (or an ear) to place it that finely, so it gets 15.
+        var allowed = 6.0
+        if text(r, "name") == "tick" {
+            allowed = 15.0
+        }
+        if num(r, "head") > -50.0 or num(r, "tail") > -50.0 or num(r, "peak") > -1.0 or num(r, "cents").abs() > allowed {
+            bad += 1
+        }
+    }
+    if mode == "bake" {
+        ws.close()
+        browser.kill()
+        return
+    }
+    if mode == "live" {
+        // The story itself with sound on, listened to through an analyser (about 25 seconds).
+        id += 1
+        let live = try json.parse(try eval(ws, id, String("cw.live()"), 120000))
+        println("")
+        println("live: {num(live, "contexts"):.0} context at {num(live, "rate"):.0} Hz, {num(live, "latency"):.0} ms output latency")
+        let steps = live.get("steps") ?? Json.Null
+        for i in 0usize..steps.len() {
+            println("  {(steps.at(i) ?? Json.Null).as_str() ?? String()}")
+        }
+        println("  loudest sample heard, dB: {live.get("heard") ?? Json.Null}")
+        let problems = live.get("problems") ?? Json.Null
+        println("  {problems.len()} errors or warnings {problems}")
+        id += 1
+        let lab = try json.parse(try eval(ws, id, String("cw.lab()"), 300000))
+        let broke = lab.get("problems") ?? Json.Null
+        let silent = lab.get("silent") ?? Json.Null
+        println("sound lab: {num(lab, "buttons"):.0} buttons pressed, loudest {num(lab, "peak"):.1} dB, {text(lab, "state")}")
+        println("  {silent.len()} silent {silent}, {broke.len()} errors {broke}")
+        ws.close()
+        browser.kill()
+        if problems.len() + broke.len() + silent.len() > 0 {
+            exit(1)
+        }
+        return
+    }
+
+    println("")
+    println("{"file":<18} {"secs":>5} {"peak":>6} {"rms":>6} {"lmax":>6} {"lint":>6} {"head":>6} {"tail":>6} {"<200":>4} {"-2k":>4} {"-6k":>4} {">6k":>4} {"late":>6}")
+    id += 1
+    let jobs = try json.parse(try eval(ws, id, String("cw.jobs()"), 10000))
+    for i in 0usize..jobs.len() {
+        id += 1
+        let info = try json.parse(try eval(ws, id, "cw.job({i})", 120000))
+        let path = try save(ws, mut id, info, dir.copy())
+        let beats = beats_of(info)
+        let c = try check(path, beats)
+        bad += row(text(info, "file"), info, c, beats.len())
+    }
+
+    println("")
+    println("{"bed":<18} {"secs":>5} {"peak":>6} {"rms":>6} {"lmax":>6} {"lint":>6} {"seam":>6} {"step":>6} {"<200":>4} {"-2k":>4} {"-6k":>4} {">6k":>4}  in the mix: bed, hit over it")
+    for ramp in ["slick", "aurora", "bloom", "ice", "ember"] {
+        id += 1
+        let info = try json.parse(try eval(ws, id, "cw.bed('{ramp}')", 30000))
+        let path = try save(ws, mut id, info, dir.copy())
+        let c = try check(path, List<f64>())
+        id += 1
+        let mix = try json.parse(try eval(ws, id, "cw.mix('{ramp}')", 60000))
+        var note = String()
+        if num(info, "seam") > num(info, "step") * 1.5 {
+            note = String(" SEAM")
+            bad += 1
+        }
+        println("{text(info, "file"):<18} {c.seconds:>5.2} {c.peak:>6.1} {c.rms:>6.1} {num(info, "lmax"):>6.1} {num(info, "lint"):>6.1} {db(num(info, "seam")):>6.0} {db(num(info, "step")):>6.0} {c.low * 100.0:>4.0} {c.body * 100.0:>4.0} {c.presence * 100.0:>4.0} {c.air * 100.0:>4.0}  {num(mix, "bed"):.1}, {num(mix, "hit"):.1}{note}")
+    }
+
+    if mode != "quick" {
+        println("")
+        println("playing the sample story to record its events...")
+        id += 1
+        let traced = try json.parse(try eval(ws, id, String("cw.trace()"), 600000))
+        println("{num(traced, "cards"):.0} cards, {num(traced, "events"):.0} events in {num(traced, "seconds"):.1} s, slowest card {text(traced, "slowest")}: {traced.get("names") ?? Json.Null}")
+        id += 1
+        let info = try json.parse(try eval(ws, id, String("cw.arc()"), 600000))
+        let path = try save(ws, mut id, info, dir.copy())
+        let beats = beats_of(info)
+        let c = try check(path, beats)
+        println("{"file":<18} {"secs":>5} {"peak":>6} {"rms":>6} {"lmax":>6} {"lint":>6} {"head":>6} {"tail":>6} {"<200":>4} {"-2k":>4} {"-6k":>4} {">6k":>4} {"late":>6}")
+        bad += row(String("arc"), info, c, beats.len())
+        println("{num(info, "played"):.0} of {num(info, "events"):.0} events played (the rest are count grains closer together than the engine plays them), {beats.len()} hits checked against the times the story sent them")
+    }
+
+    ws.close()
+    browser.kill()
+    if bad > 0 {
+        println("{bad} problems")
+        exit(1)
+    }
+    println("no problems")
+}

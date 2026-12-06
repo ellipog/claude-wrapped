@@ -1,0 +1,144 @@
+// Copies each source that has `ssh = "user@host"` in wrapped.toml from that machine into
+// data/raw/<machine>/<kind>, over SSH, before extracting. It only reads there: T3's live database
+// is snapshotted with SQLite's backup into /tmp on that machine, copied, and the snapshot removed.
+// Claude Code logs are added to the local copy and never deleted from it, so sessions Claude Code
+// cleans up there (after 30 days) stay counted here.
+import std.process.{Command}
+import std.fs.{make_dir_all, write}
+import std.shell.{quote}
+import config.{SourceConf, local_path}
+
+fn ssh_args(target: String) -> List<String> {
+    return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target.copy()]
+}
+
+// Runs a command there and gives its standard output, or none if it failed.
+fn remote(target: String, cmd: String, timeout_ms: u64) -> List<u8>? {
+    let out = match Command.new(String("ssh")).args(ssh_args(target.copy())).arg(cmd.copy()).timeout(timeout_ms).output() {
+        ok(o) => o,
+        err(e) => {
+            eprintln("  ssh failed: {e}")
+            return none
+        },
+    }
+    if not out.status.success() {
+        let msg = String.from_utf8(out.stderr.copy()) ?? String()
+        if not msg.trim().is_empty() {
+            eprintln("  {target}: {msg.trim()}")
+        }
+        return none
+    }
+    return some(out.stdout.copy())
+}
+
+fn untar(bytes: List<u8>, dir: String) -> bool {
+    if let err(_) = make_dir_all(dir.copy()) {
+        return false
+    }
+    return match Command.new(String("tar")).args(["-xzf", "-", "-C", dir.copy()]).input(bytes).output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    }
+}
+
+fn gunzip_to(bytes: List<u8>, path: String) -> bool {
+    let plain = match Command.new(String("gzip")).args(["-dc"]).input(bytes).output() {
+        ok(o) => o.stdout.copy(),
+        err(_) => return false,
+    }
+    if plain.is_empty() {
+        return false
+    }
+    return match write(path, plain) {
+        ok => true,
+        err(_) => false,
+    }
+}
+
+// The path as the remote shell should see it, quoted. A command over SSH starts in the home
+// folder there, so ~/x is just x.
+fn plain_path(p: String) -> String {
+    if p == "~" {
+        return String(".")
+    }
+    if p.starts_with("~/") {
+        return p[2..].copy()
+    }
+    return p.copy()
+}
+
+fn remote_path(p: String) -> String {
+    return quote(plain_path(p))
+}
+
+fn safe_name(s: String) -> String {
+    var out = String()
+    for r in s.runes() {
+        let c = "{r}"
+        if (c >= "a" and c <= "z") or (c >= "0" and c <= "9") or c == "-" {
+            out.push_str(c)
+        } else {
+            out.push_str("-")
+        }
+    }
+    return out
+}
+
+// Pulls one source. Gives a line saying what happened.
+pub fn pull_source(s: SourceConf) -> String {
+    let target = s.ssh.copy()
+    let path = remote_path(s.path.copy())
+    let dest = local_path(s.copy())
+    if let err(e) = make_dir_all(dest.copy()) {
+        return "{s.machine} {s.kind}: can't make {dest}: {e}"
+    }
+    if s.kind == "claude-code" or s.kind == "codex" {
+        if let b = remote(target.copy(), "tar -C {path} -czf - .", 900000) {
+            if untar(b, dest.copy()) {
+                return "{s.machine}: Claude Code logs copied"
+            }
+        }
+        return "{s.machine}: couldn't copy Claude Code logs from {target}:{s.path}"
+    }
+    if s.kind == "t3" {
+        var notes: List<String> = []
+        let snap = "/tmp/claude-wrapped-{safe_name(s.machine.copy())}-t3.sqlite"
+        if let _ = remote(target.copy(), "sqlite3 {quote("file:{plain_path(s.path.copy())}/statev2.sqlite?mode=ro")} '.backup {snap}' && chmod 600 {snap}", 600000) {
+            if let b = remote(target.copy(), "gzip -c {snap}", 600000) {
+                if gunzip_to(b, "{dest}/statev2.sqlite") {
+                    notes.push(String("database snapshot"))
+                }
+            }
+            _ = remote(target.copy(), "rm -f {snap}", 30000)
+        } else {
+            notes.push(String("no sqlite3 there for a snapshot"))
+        }
+        if let b = remote(target.copy(), "cd {path} && tar -czf - usage-scan-cache-v*.json usage-model-rates.json", 300000) {
+            if untar(b, dest.copy()) {
+                notes.push(String("usage cache"))
+            }
+        }
+        return "{s.machine}: T3 {notes.join(", ")}"
+    }
+    if s.kind == "cliproxy" {
+        // gzip one file at a time: the collector keeps appending to events.jsonl, and tar fails on
+        // a file that grows while it reads. A half-written last line is skipped when read.
+        var copied = 0
+        for name in ["events.jsonl", "t3-imports.jsonl", "limits-history.jsonl", "limits.json", "offers.json", "imports-log.jsonl", "meta.json"] {
+            if let b = remote(target.copy(), "gzip -c {path}/{name}", 600000) {
+                if gunzip_to(b, "{dest}/{name}") {
+                    copied += 1
+                }
+            }
+        }
+        return "{s.machine}: {copied} proxy usage files copied"
+    }
+    // claude-ai and requests: one file.
+    if let b = remote(target.copy(), "gzip -c {path}", 600000) {
+        let name = if s.kind == "claude-ai" { String("conversations.json") } else { String("requests.jsonl") }
+        if gunzip_to(b, "{dest}/{name}") {
+            return "{s.machine}: {s.kind} copied"
+        }
+    }
+    return "{s.machine}: couldn't copy {target}:{s.path}"
+}

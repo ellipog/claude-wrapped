@@ -1,0 +1,196 @@
+<!doctype html>
+<!-- Presses the save buttons the way a person would and checks the files that come out: every
+     card as a picture and as a GIF, a video, the sheet (several cards, one file or a zip), cancel,
+     and the dashboard's panels. Run it with the selftest runner:
+       calx tools/screens/selftest.calx 'http://127.0.0.1:8787/tools/screens/savetest.html'
+     ?app=/web/%3Fsample picks the page under test. ?cards=tokens,week checks only those cards. -->
+<meta charset="utf-8">
+<title>savetest</title>
+<style>html, body { margin: 0; background: #000; color: #ccc; font: 12px monospace; } iframe { border: 0; display: block; }</style>
+<iframe id="f" width="390" height="844"></iframe>
+<pre id="out"></pre>
+<script>
+const q = new URLSearchParams(location.search);
+const app = q.get('app') || '/web/?sample&seed=5';
+const only = (q.get('cards') || '').split(',').filter(Boolean);
+const f = document.getElementById('f');
+const results = [];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const doc = () => f.contentDocument;
+const win = () => f.contentWindow;
+const $ = (s) => doc().querySelector(s);
+const count = () => ($('.chrome__count') || {}).textContent || '';
+const check = (name, pass, detail = '') => results.push({ name, pass: !!pass, detail: String(detail) });
+const until = async (fn, ms = 60000) => { const t0 = performance.now(); while (performance.now() - t0 < ms) { if (fn()) return true; await sleep(50); } return false; };
+
+// Every download the page starts lands here instead of on disk.
+const saved = [];
+function catchDownloads() { win().HTMLAnchorElement.prototype.click = function () { if (this.download) saved.push({ name: this.download, href: this.href }); }; }
+async function next(press, ms) {
+  const n = saved.length;
+  press();
+  if (!(await until(() => saved.length > n, ms))) return null;
+  const s = saved[saved.length - 1];
+  return { name: s.name, blob: await (await win().fetch(s.href)).blob() };
+}
+
+async function picture(blob) { const b = await createImageBitmap(blob); return [b.width, b.height]; }
+
+// Frame count and size of a GIF, and whether two of its frames differ.
+async function gif(blob) {
+  const dec = new ImageDecoder({ data: await blob.arrayBuffer(), type: 'image/gif' });
+  await dec.tracks.ready;
+  await dec.completed;
+  const n = dec.tracks.selectedTrack.frameCount;
+  const c = new OffscreenCanvas(54, 96), x = c.getContext('2d', { willReadFrequently: true });
+  const sum = async (i) => { const { image } = await dec.decode({ frameIndex: i }); const size = [image.displayWidth, image.displayHeight]; x.drawImage(image, 0, 0, 54, 96); image.close(); return { size, px: x.getImageData(0, 0, 54, 96).data.reduce((s, v, k) => s + v * ((k % 97) + 1), 0) }; };
+  const a = await sum(0), b = await sum(Math.floor(n / 2));
+  return { frames: n, size: a.size, moves: a.px !== b.px };
+}
+
+function video(blob) {
+  return new Promise((done) => {
+    const v = document.createElement('video');
+    v.muted = true;
+    v.onloadedmetadata = () => done({ size: [v.videoWidth, v.videoHeight], seconds: v.duration });
+    v.onerror = () => done({ size: [0, 0], seconds: 0 });
+    v.src = URL.createObjectURL(blob);
+  });
+}
+
+// The names in a stored zip, read from its index.
+async function zipNames(blob) {
+  const b = new Uint8Array(await blob.arrayBuffer()), v = new DataView(b.buffer);
+  const end = b.length - 22, n = v.getUint16(end + 10, true);
+  let at = v.getUint32(end + 16, true);
+  const names = [];
+  for (let i = 0; i < n; i++) { const len = v.getUint16(at + 28, true); names.push(new TextDecoder().decode(b.subarray(at + 46, at + 46 + len))); at += 46 + len + v.getUint16(at + 30, true) + v.getUint16(at + 32, true); }
+  return names;
+}
+
+async function load(url) {
+  f.src = 'about:blank';
+  await sleep(50);
+  f.src = url;
+  return until(() => doc() && doc().documentElement.dataset.ready === '1', 15000);
+}
+
+const row = (sel) => doc().querySelector('.save ' + sel);
+const sheet = (sel) => doc().querySelector('.sheet ' + sel);
+const idle = () => until(() => $('.save').dataset.state === 'idle' && !win().wrapped.story.exporting, 60000);
+
+async function run() {
+  check('loads', await load(app), app);
+  catchDownloads();
+  const story = win().wrapped.story;
+  const stage = $('.stage').getBoundingClientRect(), bar = $('.save').getBoundingClientRect();
+  check('the row sits under the stage', bar.top >= stage.bottom - 1 && bar.bottom <= win().innerHeight + 1, `stage ends ${stage.bottom}, row ${bar.top} to ${bar.bottom}`);
+  check('the row has Picture, GIF and More', row('[data-kind="png"]') && row('[data-kind="gif"]') && row('[data-act="more"]'));
+  await until(() => row('[data-kind="video"]'), 4000);
+  const canVideo = !!row('[data-kind="video"]');
+
+  const rail = [...doc().querySelectorAll('.rail--index button')];
+  let pngBytes = 0, gifBytes = 0, pngMs = 0, gifMs = 0, done = 0;
+  for (let i = 0; i < story.cards.length; i++) {
+    const id = story.cards[i].id;
+    if (only.length && !only.includes(id)) continue;
+    rail[i].click();
+    await until(() => story.index === i && !story.wipe.busy, 4000);
+    const at = count();
+    let t0 = performance.now();
+    const p = await next(() => row('[data-kind="png"]').click(), 20000);
+    pngMs += performance.now() - t0;
+    const dim = p ? await picture(p.blob) : [0, 0];
+    check(`${id}: picture is 1080 x 1920`, p && dim[0] === 1080 && dim[1] === 1920 && /\.png$/.test(p.name), p ? `${p.name} ${dim.join('x')} ${p.blob.size} bytes` : 'no file');
+    await idle();
+    t0 = performance.now();
+    let g = await next(() => row('[data-kind="gif"]').click(), 2500);
+    // A card with a question asks for the answer first: the sheet opens with that card picked.
+    if (!g && sheet('[data-guess]')) {
+      check(`${id}: asks for the guess before a GIF`, doc().querySelector('.sheet').open && sheet('[data-kind="gif"]').getAttribute('aria-checked') === 'true');
+      g = await next(() => sheet('[data-act="go"]').click(), 60000);
+      await until(() => !doc().querySelector('.sheet').open, 4000);
+    } else if (!g) g = await next(() => {}, 60000);
+    gifMs += performance.now() - t0;
+    const info = g ? await gif(g.blob) : { frames: 0, size: [0, 0], moves: false };
+    check(`${id}: GIF is 540 x 960 and moves`, g && info.frames > 1 && info.moves && info.size[0] === 540 && info.size[1] === 960, g ? `${g.name} ${info.frames} frames ${g.blob.size} bytes` : 'no file');
+    await idle();
+    check(`${id}: saving left the story where it was`, count() === at && !$('.story').classList.contains('is-paused') && !story.exporting, count());
+    if (p) pngBytes += p.blob.size;
+    if (g) gifBytes += g.blob.size;
+    done++;
+  }
+  check(`${done} cards: a picture is ${Math.round(pngBytes / done / 1000)} KB in ${Math.round(pngMs / done)} ms, a GIF ${Math.round(gifBytes / done / 1000)} KB in ${Math.round(gifMs / done)} ms, on average`, done > 0);
+
+  // Video, and stopping one.
+  const tokens = story.cards.findIndex((c) => c.id === 'tokens');
+  if (tokens >= 0) { rail[tokens].click(); await until(() => story.index === tokens && !story.wipe.busy, 4000); }
+  if (canVideo) {
+    const t0 = performance.now();
+    const v = await next(() => row('[data-kind="video"]').click(), 120000);
+    const info = v ? await video(v.blob) : { size: [0, 0], seconds: 0 };
+    check(`video is 1080 x 1920${v ? ` (${info.seconds.toFixed(1)} s, ${Math.round(v.blob.size / 1000)} KB, made in ${Math.round(performance.now() - t0)} ms)` : ''}`, v && info.size[0] === 1080 && info.size[1] === 1920 && info.seconds > 1, v ? `${v.name} ${info.seconds.toFixed(1)} s ${v.blob.size} bytes in ${Math.round(performance.now() - t0)} ms` : 'no file');
+    await idle();
+  }
+  const n = saved.length;
+  row('[data-kind="gif"]').click();
+  await until(() => row('[data-act="stop"]'), 2000);
+  check('a GIF shows its progress and a way out', row('.save__bar canvas') && row('[data-act="stop"]'));
+  row('[data-act="stop"]')?.click();
+  await idle();
+  check('cancel stops the save', saved.length === n && $('.save').dataset.state === 'idle');
+
+  // The sheet: three cards as one GIF, then every card as pictures in a zip.
+  row('[data-act="more"]').click();
+  await until(() => doc().querySelector('.sheet')?.open, 2000);
+  check('More opens the sheet', doc().querySelector('.sheet')?.open && doc().querySelectorAll('.sheet .thumb').length === story.cards.length);
+  check('the story waits while the sheet is up', story.exporting === true);
+  const before = count();
+  win().dispatchEvent(new (win().KeyboardEvent)('keydown', { key: 'ArrowRight', bubbles: true }));
+  await sleep(500);
+  check('keys do not move the story under the sheet', count() === before, count());
+  sheet('[data-set="none"]').click();
+  for (const id of ['night', 'cache', 'months']) sheet(`[data-card="${id}"]`)?.click();
+  sheet('[data-kind="gif"]').click();
+  sheet('[data-as="one"]').click();
+  await until(() => /\d:\d\d/.test(sheet('.sheet__sum').textContent) && /about/.test(sheet('.sheet__sum').textContent), 15000);
+  check('the sheet says how long and how big', /Cards\s*3/.test(sheet('.sheet__sum').textContent) && /\d:\d\d/.test(sheet('.sheet__sum').textContent), sheet('.sheet__sum').textContent.replace(/\s+/g, ' '));
+  const one = await next(() => sheet('[data-act="go"]').click(), 120000);
+  const oneInfo = one ? await gif(one.blob) : { frames: 0 };
+  check('three cards as one GIF', one && /\.gif$/.test(one.name) && oneInfo.frames > 100, one ? `${one.name} ${oneInfo.frames} frames ${one.blob.size} bytes` : 'no file');
+  await until(() => !doc().querySelector('.sheet').open, 4000);
+  check('the sheet closes when the file is saved', !doc().querySelector('.sheet').open && !story.exporting);
+
+  row('[data-act="more"]').click();
+  await until(() => doc().querySelector('.sheet')?.open, 2000);
+  sheet('[data-set="all"]').click();
+  sheet('[data-kind="png"]').click();
+  await sleep(200);
+  const all = await next(() => sheet('[data-act="go"]').click(), 120000);
+  const names = all ? await zipNames(all.blob) : [];
+  check('every card as pictures in a zip', all && /\.zip$/.test(all.name) && names.length === story.cards.length && names.every((x) => /\.png$/.test(x)), all ? `${all.name} ${names.length} files ${all.blob.size} bytes` : 'no file');
+  await until(() => !doc().querySelector('.sheet').open, 4000);
+
+  // The dashboard's panels.
+  win().location.hash = '#/dashboard';
+  await until(() => $('.dash .panel'), 4000);
+  const panel = await next(() => $('.panel [data-save]').click(), 20000);
+  const pd = panel ? await picture(panel.blob) : [0, 0];
+  check('a dashboard panel saves as a picture', panel && pd[0] > 600 && pd[1] > 200, panel ? `${panel.name} ${pd.join('x')}` : 'no file');
+  const panels = await next(() => $('[data-save="all"]').click(), 120000);
+  const pn = panels ? await zipNames(panels.blob) : [];
+  check('all panels save as a zip', panels && pn.length === doc().querySelectorAll('.panel').length, panels ? `${panels.name} ${pn.length} files` : 'no file');
+
+  const errors = win().__errors || [];
+  check('no page errors', errors.length === 0, errors.join(' | '));
+}
+
+f.addEventListener('load', () => {
+  try { win().__errors = win().__errors || []; win().addEventListener('error', (e) => win().__errors.push(e.message)); win().addEventListener('unhandledrejection', (e) => win().__errors.push(String(e.reason))); } catch {}
+});
+run().catch((e) => check('harness', false, e && e.stack || e)).finally(() => {
+  const failed = results.filter((r) => !r.pass);
+  document.getElementById('out').textContent = JSON.stringify({ passed: results.length - failed.length, failed: failed.length, results }, null, 1);
+  document.documentElement.dataset.done = '1';
+});
+</script>

@@ -1,0 +1,153 @@
+// T3 Code's usage scan cache (usage-scan-cache-v*.json): one record per API request it read from
+// the Claude Code logs, kept after Claude Code deletes old logs (30 days). It fills in what the
+// logs no longer have, with the log's path, so the project is known.
+import std.fs.{read_text, list, exists}
+import std.json.{Json, parse}
+import std.sqlite.{Database}
+import req.{new_req, req_insert, put_req}
+import store.{clear_source, set_source, mark_source}
+import util.{project_from_dirname, now_ms, is_work}
+import src_cc.{known_projects}
+// Where one T3 usage cache folder is, and how its rows are labelled.
+pub struct ScanFile {
+    pub src: String
+    pub label: String
+    pub machine: String
+    pub dir: String    // the folder holding usage-scan-cache-v*.json
+    pub words: List<String>
+}
+
+fn newest_cache(dir: String) -> String? {
+    if not exists(dir.copy()) {
+        return none
+    }
+    let names = match list(dir.copy()) { ok(l) => l, err(_) => List<String>() }
+    var best = String()
+    var best_v: i64 = -1
+    for n in names {
+        if n.starts_with("usage-scan-cache-v") and n.ends_with(".json") {
+            let v = i64.parse(n["usage-scan-cache-v".len()..n.len() - 5].copy()) ?? 0
+            if v > best_v {
+                best_v = v
+                best = n.copy()
+            }
+        }
+    }
+    if best.is_empty() {
+        return none
+    }
+    return some("{dir}/{best}")
+}
+
+fn num(r: Json, i: usize) -> i64 {
+    if let v = r.at(i) {
+        return v.as_i64() ?? 0
+    }
+    return 0
+}
+
+// The project folder's name in a log path: the name after ".../projects/".
+fn project_dir(p: String) -> String {
+    let n = p.replace("\\", "/")
+    if let i = n.find("/projects/") {
+        let rest = n[i + 10..].copy()
+        if let (d, _) = rest.split_once("/") {
+            return d
+        }
+        return rest
+    }
+    return String()
+}
+
+fn file_session(p: String) -> String {
+    let n = p.replace("\\", "/")
+    let parts = n.split("/")
+    if parts.is_empty() {
+        return String()
+    }
+    let last = parts[parts.len() - 1].copy()
+    if n.contains("/subagents/") and parts.len() >= 3 {
+        return parts[parts.len() - 3].copy()
+    }
+    return last.trim_suffix(".jsonl").copy()
+}
+
+pub fn extract_scan(db: Database, s: ScanFile) ! Error {
+    let file = match newest_cache(s.dir.copy()) {
+        some(f) => f,
+        none => {
+            try mark_source(db, s.src.copy(), s.label.copy(), String("missing"), "no usage-scan-cache in {s.dir}")
+            return
+        },
+    }
+    let known = known_projects(db)
+    let body = try read_text(file.copy()) ?? String()
+    let root = try parse(body)
+    let models = root.get(String("models")) ?? Json.Null
+    let files = root.get(String("files")) ?? Json.Null
+    let src = s.src.copy()
+    try clear_source(db, ["req"], src.copy())
+    try db.begin()
+    let st = try req_insert(db)
+    var n: i64 = 0
+    var first: i64 = 0
+    var last: i64 = 0
+    for p in files.keys() {
+        let f = files.get(p.copy()) ?? Json.Null
+        if (f.get(String("p")) ?? Json.Null).as_str() != some(String("claude")) {
+            continue
+        }
+        let low = p.to_lower_root()
+        var project = String()
+        if is_work(low.copy(), s.words.copy()) {
+            project = String("Work")
+        } else {
+            project = project_from_dirname(project_dir(p.copy()), known, s.words.copy())
+        }
+        let session = file_session(p.copy())
+        let side: i64 = if p.contains("subagents") { 1 } else { 0 }
+        for part in ["r", "t"] {
+            let recs = f.get(String(part)) ?? Json.Null
+            var i: usize = 0
+            while i < recs.len() {
+                let r = recs.at(i) ?? Json.Null
+                i += 1
+                let ts = num(r, 0)
+                let model = (models.at(usize.wrap(num(r, 1))) ?? Json.Null).as_str() ?? String()
+                if ts <= 0 or model.is_empty() or model == "<synthetic>" {
+                    continue
+                }
+                var q = new_req(src.copy(), s.machine.copy())
+                q.ts = ts
+                q.model = model
+                q.input = num(r, 3)
+                q.cread = num(r, 4)
+                q.cwrite = num(r, 5)
+                q.output = num(r, 6)
+                q.reasoning = num(r, 7)
+                q.cwrite_1h = num(r, 13)
+                let id = (r.at(8) ?? Json.Null).as_str() ?? String()
+                if let (m, _) = id.split_once(":") {
+                    q.msg = m
+                } else {
+                    q.msg = id
+                }
+                q.project = project.copy()
+                q.session = session.copy()
+                q.app = String("T3 Code")
+                q.sidechain = side
+                try put_req(st, q)
+                n += 1
+                if first == 0 or ts < first {
+                    first = ts
+                }
+                if ts > last {
+                    last = ts
+                }
+            }
+        }
+    }
+    st.finish()
+    try db.commit()
+    try set_source(db, src, s.label.copy(), n, first, last, String("ok"), "{files.len()} log files", now_ms())
+}

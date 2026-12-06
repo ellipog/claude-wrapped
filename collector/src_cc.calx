@@ -1,0 +1,554 @@
+// Claude Code session logs (~/.claude/projects/<dir>/<session>.jsonl, and subagents/ under a
+// session's folder). Each assistant message is one API request with its exact usage, model,
+// tool calls, working directory, branch and the app that started it (entrypoint).
+import std.fs.{read, walk, Kind, Entry, exists}
+import std.json.{json}
+import std.path.{file_name, file_stem}
+import std.sqlite.{Database, Value}
+import req.{Req, new_req, req_insert, put_req}
+import store.{clear_source, set_source, mark_source}
+import util.{iso_ms, project_from_cwd, project_from_dirname, app_label, is_work, now_ms}
+
+@json
+struct Head {
+    @json_key("type")
+    kind: String?
+}
+
+@json
+struct Usage {
+    input_tokens: i64 = 0
+    output_tokens: i64 = 0
+    cache_creation_input_tokens: i64 = 0
+    cache_read_input_tokens: i64 = 0
+    output_tokens_details: UsageDetails?
+    cache_creation: CacheCreation?
+}
+
+@json
+struct UsageDetails {
+    thinking_tokens: i64 = 0
+}
+
+@json
+struct CacheCreation {
+    ephemeral_1h_input_tokens: i64 = 0
+    ephemeral_5m_input_tokens: i64 = 0
+}
+
+@json
+struct ToolInput {
+    file_path: String?
+    notebook_path: String?
+}
+
+@json
+struct Block {
+    @json_key("type")
+    kind: String?
+    id: String?
+    name: String?
+    input: ToolInput?
+}
+
+@json
+struct AMessage {
+    id: String?
+    model: String?
+    usage: Usage?
+    content: List<Block>?
+}
+
+@json
+struct BareMessage {
+    id: String?
+    model: String?
+    usage: Usage?
+}
+
+@json
+struct Assistant {
+    timestamp: String?
+    @json_key("sessionId")
+    session_id: String?
+    cwd: String?
+    @json_key("gitBranch")
+    git_branch: String?
+    entrypoint: String?
+    version: String?
+    @json_key("isSidechain")
+    is_sidechain: bool = false
+    message: AMessage?
+}
+
+// The same line without its content, for the few whose tool inputs don't read as ToolInput.
+@json
+struct AssistantBare {
+    timestamp: String?
+    @json_key("sessionId")
+    session_id: String?
+    cwd: String?
+    @json_key("gitBranch")
+    git_branch: String?
+    entrypoint: String?
+    version: String?
+    @json_key("isSidechain")
+    is_sidechain: bool = false
+    message: BareMessage?
+}
+
+@json
+struct User {
+    timestamp: String?
+    @json_key("sessionId")
+    session_id: String?
+    cwd: String?
+    @json_key("gitBranch")
+    git_branch: String?
+    entrypoint: String?
+    @json_key("isSidechain")
+    is_sidechain: bool = false
+    @json_key("isMeta")
+    is_meta: bool = false
+    @json_key("isCompactSummary")
+    is_compact: bool = false
+}
+
+@json
+struct OutputConfig {
+    effort: String?
+}
+
+@json
+struct Params {
+    model: String?
+    output_config: OutputConfig?
+}
+
+@json
+struct ApiRequest {
+    params: Params?
+}
+
+@json
+struct Titled {
+    @json_key("customTitle")
+    custom_title: String?
+    @json_key("agentName")
+    agent_name: String?
+    summary: String?
+}
+
+@json
+struct CostState {
+    @json_key("totalLinesAdded")
+    lines_added: i64 = 0
+    @json_key("totalLinesRemoved")
+    lines_removed: i64 = 0
+    @json_key("totalCostUSD")
+    cost_usd: f64 = 0.0
+    @json_key("totalAPIDuration")
+    api_ms: i64 = 0
+}
+
+pub struct Tool {
+    pub ts: i64
+    pub session: String
+    pub tool_id: String
+    pub name: String
+    pub file: String
+}
+
+pub struct Session {
+    pub session: String
+    pub project: String
+    pub app: String
+    pub cwd: String
+    pub branch: String
+    pub title: String
+    pub first: i64
+    pub last: i64
+    pub turns: i64
+    pub user_turns: i64
+    pub lines_added: i64
+    pub lines_removed: i64
+    pub cost_usd: f64
+    pub sidechain: i64
+    pub version: String
+    pub api_ms: i64
+}
+
+struct Job {
+    path: String
+    dir: String          // the project folder's name
+    reqs: List<Req>
+    tools: List<Tool>
+    session: Session
+    lines: i64
+    bad: i64
+}
+
+fn empty_session() -> Session {
+    return Session { session: String(), project: String(), app: String(), cwd: String(), branch: String(), title: String(), first: 0, last: 0, turns: 0, user_turns: 0, lines_added: 0, lines_removed: 0, cost_usd: 0.0, sidechain: 0, version: String(), api_ms: 0 }
+}
+
+// A file path as it reads inside its project: worktree and repo prefixes dropped.
+fn short_file(file: String, cwd: String, project: String, work: List<String>) -> String {
+    if file.is_empty() or is_work(file.copy(), work) or project == "Work" {
+        return String()
+    }
+    let p = file.replace("\\", "/")
+    let c = cwd.replace("\\", "/")
+    if not c.is_empty() and p.starts_with("{c}/") {
+        return "{project}/{p[c.len() + 1..]}"
+    }
+    let low = p.to_lower_root()
+    for marker in ["/.t3/worktrees/", "/documents/github/"] {
+        if let i = low.find(marker) {
+            // worktrees: <project>/<branch>/rest; repos: <project>/rest
+            let rest = p[i + marker.len()..].copy()
+            if marker == "/.t3/worktrees/" {
+                let parts = rest.split("/")
+                if parts.len() > 2 {
+                    return "{parts[0]}/{parts[2..].join("/")}"
+                }
+            }
+            return rest
+        }
+    }
+    if let name = file_name(p.copy()) {
+        return "{project}/{name}"
+    }
+    return String()
+}
+
+fn read_file_text(p: String) -> String {
+    let bytes = match read(p) { ok(b) => b, err(_) => List<u8>() }
+    return String.from_utf8(bytes) ?? String()
+}
+
+fn parse_job(job: mut Job, known: List<String>, src: String, machine: String, force_work: bool, words: List<String>) {
+    let text = read_file_text(job.path.copy())
+    let fname = file_stem(job.path.copy()) ?? String()
+    job.session.session = fname.copy()
+    if job.path.contains("/subagents/") {
+        job.session.sidechain = 1
+    }
+    var effort = String()
+    var seen = Map<String, usize>()      // message id -> index in job.reqs
+    var tool_seen = Map<String, bool>()
+    var branch_counts = Map<String, i64>()
+    var entry = String()
+    for line in text.lines() {
+        if line.is_empty() {
+            continue
+        }
+        job.lines += 1
+        // Most lines are tool results, attachments and snapshots: skip them before parsing.
+        let is_asst = line.contains("\"type\":\"assistant\"")
+        let is_user = line.contains("\"type\":\"user\"")
+        let is_api = line.contains("\"type\":\"api-request\"")
+        let is_meta = line.contains("\"type\":\"custom-title\"") or line.contains("\"type\":\"agent-name\"") or line.contains("\"type\":\"cost-state\"") or line.contains("\"type\":\"summary\"")
+        if not (is_asst or is_user or is_api or is_meta) {
+            continue
+        }
+        let head = match Head.from_json_text(line.copy()) {
+            ok(h) => h,
+            err(_) => {
+                job.bad += 1
+                continue
+            },
+        }
+        let kind = head.kind ?? String()
+        if kind == "assistant" {
+            let a = match Assistant.from_json_text(line.copy()) {
+                ok(x) => x,
+                err(_) => {
+                    // Content that doesn't read as plain tool inputs: take the line without it.
+                    match AssistantBare.from_json_text(line.copy()) {
+                        ok(b) => Assistant { timestamp: b.timestamp, session_id: b.session_id, cwd: b.cwd, git_branch: b.git_branch, entrypoint: b.entrypoint, version: b.version, is_sidechain: b.is_sidechain, message: if let m = b.message { some(AMessage { id: m.id.copy(), model: m.model.copy(), usage: m.usage, content: none }) } else { none } },
+                        err(_) => {
+                            job.bad += 1
+                            continue
+                        },
+                    }
+                },
+            }
+            let ts = iso_ms(a.timestamp ?? String())
+            if let c = a.cwd {
+                if job.session.cwd.is_empty() {
+                    job.session.cwd = c.copy()
+                }
+            }
+            if let b = a.git_branch {
+                if not b.is_empty() and b != "HEAD" {
+                    if branch_counts.contains(b.copy()) {
+                        branch_counts[b.copy()] += 1
+                    } else {
+                        branch_counts.insert(b.copy(), 1)
+                    }
+                }
+            }
+            if let e = a.entrypoint {
+                entry = e.copy()
+            }
+            if let v = a.version {
+                job.session.version = v.copy()
+            }
+            if a.is_sidechain {
+                job.session.sidechain = 1
+            }
+            if let sid = a.session_id {
+                if job.session.sidechain == 0 {
+                    job.session.session = sid.copy()
+                }
+            }
+            if ts > 0 {
+                if job.session.first == 0 or ts < job.session.first {
+                    job.session.first = ts
+                }
+                if ts > job.session.last {
+                    job.session.last = ts
+                }
+            }
+            if let m = a.message {
+                let model = m.model.copy() ?? String()
+                if model.is_empty() or model == "<synthetic>" {
+                    continue
+                }
+                let id = m.id.copy() ?? String()
+                var ntools: i64 = 0
+                if let blocks = m.content {
+                    for bl in blocks {
+                        if (bl.kind.copy() ?? String()) == "tool_use" {
+                            let tid = bl.id.copy() ?? String()
+                            if tool_seen.contains(tid.copy()) {
+                                continue
+                            }
+                            tool_seen.insert(tid.copy(), true)
+                            ntools += 1
+                            var file = String()
+                            if let inp = bl.input {
+                                file = inp.file_path.copy() ?? inp.notebook_path.copy() ?? String()
+                            }
+                            job.tools.push(Tool { ts: ts, session: job.session.session.copy(), tool_id: tid, name: bl.name.copy() ?? String(), file: file })
+                        }
+                    }
+                }
+                let u = m.usage ?? Usage { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens_details: none, cache_creation: none }
+                if let idx = seen.find(id.copy()) {
+                    // The same message again (one line per content block): keep the fullest usage.
+                    let i = idx
+                    if u.output_tokens > job.reqs[i].output {
+                        job.reqs[i].output = u.output_tokens
+                    }
+                    job.reqs[i].tools += ntools
+                    continue
+                }
+                var r = new_req(src.copy(), machine.copy())
+                r.ts = ts
+                r.model = model
+                r.effort = effort.copy()
+                r.input = u.input_tokens
+                r.output = u.output_tokens
+                r.cread = u.cache_read_input_tokens
+                r.cwrite = u.cache_creation_input_tokens
+                if let d = u.output_tokens_details {
+                    r.reasoning = d.thinking_tokens
+                }
+                if let cc = u.cache_creation {
+                    r.cwrite_1h = cc.ephemeral_1h_input_tokens
+                }
+                r.msg = id.copy()
+                r.tools = ntools
+                r.sidechain = job.session.sidechain
+                if not id.is_empty() {
+                    seen.insert(id, job.reqs.len())
+                }
+                job.reqs.push(r)
+                job.session.turns += 1
+            }
+        } else if kind == "user" {
+            if line.contains("\"tool_result\"") {
+                continue
+            }
+            if let u = (match User.from_json_text(line.copy()) { ok(x) => some(x), err(_) => none }) {
+                if not u.is_meta and not u.is_compact and not u.is_sidechain {
+                    job.session.user_turns += 1
+                }
+                if let c = u.cwd {
+                    if job.session.cwd.is_empty() {
+                        job.session.cwd = c.copy()
+                    }
+                }
+                if let e = u.entrypoint {
+                    entry = e.copy()
+                }
+            }
+        } else if kind == "api-request" {
+            if let ar = (match ApiRequest.from_json_text(line.copy()) { ok(x) => some(x), err(_) => none }) {
+                if let p = ar.params {
+                    if let oc = p.output_config {
+                        effort = oc.effort.copy() ?? String()
+                    }
+                }
+            }
+        } else if kind == "custom-title" or kind == "agent-name" or kind == "summary" {
+            if let t = (match Titled.from_json_text(line.copy()) { ok(x) => some(x), err(_) => none }) {
+                if let ct = t.custom_title {
+                    job.session.title = ct.copy()
+                } else if let an = t.agent_name {
+                    if job.session.title.is_empty() {
+                        job.session.title = an.copy()
+                    }
+                }
+            }
+        } else if kind == "cost-state" {
+            if let cs = (match CostState.from_json_text(line.copy()) { ok(x) => some(x), err(_) => none }) {
+                job.session.lines_added = cs.lines_added
+                job.session.lines_removed = cs.lines_removed
+                job.session.cost_usd = cs.cost_usd
+                job.session.api_ms = cs.api_ms
+            }
+        }
+    }
+    var best_branch = String()
+    var best_n: i64 = 0
+    for (b, n) in branch_counts {
+        if n > best_n {
+            best_n = n
+            best_branch = b.copy()
+        }
+    }
+    job.session.branch = best_branch
+    job.session.app = app_label(entry.copy())
+    var project = String()
+    if force_work {
+        project = String("Work")
+    } else if not job.session.cwd.is_empty() {
+        project = project_from_cwd(job.session.cwd.copy(), words)
+    }
+    if project.is_empty() {
+        project = project_from_dirname(job.dir.copy(), known, words)
+    }
+    if project == "Work" {
+        job.session.title = String()
+        job.session.branch = String()
+        job.session.cwd = String()
+    }
+    job.session.project = project.copy()
+    for r in mut job.reqs {
+        r.project = project.copy()
+        r.app = job.session.app.copy()
+        r.session = job.session.session.copy()
+    }
+    for t in mut job.tools {
+        t.file = short_file(t.file.copy(), job.session.cwd.copy(), project.copy(), words)
+    }
+}
+
+// Every session log under a projects folder, with its project folder's name.
+fn find_logs(root: String) -> List<Job> {
+    var jobs: List<Job> = []
+    let entries = match walk(root.copy()) { ok(e) => e, err(_) => List<Entry>() }
+    for e in entries {
+        if e.kind != Kind.File or not e.path.ends_with(".jsonl") {
+            continue
+        }
+        let rel = e.path[root.len()..].trim_prefix("/").copy()
+        var dir = rel.copy()
+        if let (d, _) = rel.split_once("/") {
+            dir = d
+        }
+        jobs.push(Job { path: e.path.copy(), dir: dir, reqs: [], tools: [], session: empty_session(), lines: 0, bad: 0 })
+    }
+    return jobs
+}
+
+pub struct CcRoot {
+    pub src: String
+    pub label: String
+    pub machine: String
+    pub dir: String
+    pub work: bool
+    pub words: List<String>    // work words from the config
+}
+
+// Project names read from real paths in every log under the roots, for naming the folders whose
+// logs have no working directory in them.
+pub fn known_projects(db: Database) -> List<String> {
+    var names: List<String> = []
+    let rows = match db.query(String("SELECT DISTINCT project FROM session WHERE cwd != '' UNION SELECT DISTINCT project FROM thread")) { ok(r) => r, err(_) => List<List<Value>>() }
+    for row in rows {
+        let n = row[0].as_text() ?? String()
+        if not n.is_empty() {
+            names.push(n)
+        }
+    }
+    // Repo names from GitHub name the folders too.
+    let repos = match db.query(String("SELECT DISTINCT repo FROM gh_commit")) { ok(r) => r, err(_) => List<List<Value>>() }
+    for row in repos {
+        let parts = (row[0].as_text() ?? String()).split("/")
+        names.push(parts[parts.len() - 1].copy())
+    }
+    return names
+}
+
+pub fn extract_cc(db: Database, root: CcRoot) ! Error {
+    if not exists(root.dir.copy()) {
+        try mark_source(db, root.src.copy(), root.label.copy(), String("missing"), "{root.dir} not found")
+        return
+    }
+    let known = known_projects(db)
+    var jobs = find_logs(root.dir.copy())
+    let src = root.src.copy()
+    let machine = root.machine.copy()
+    let work = root.work
+    let words = root.words.copy()
+    parallel for job in mut jobs {
+        parse_job(mut job, known, src, machine, work, words)
+    }
+    try clear_source(db, ["req", "tool", "session"], src.copy())
+    try db.begin()
+    let st = try req_insert(db)
+    let ts_ins = try db.prepare(String("INSERT INTO tool VALUES (?, ?, ?, ?, ?, ?, ?, ?)"))
+    let ss_ins = try db.prepare(String("INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"))
+    var n: i64 = 0
+    var first: i64 = 0
+    var last: i64 = 0
+    var bad: i64 = 0
+    var lines: i64 = 0
+    for job in jobs {
+        bad += job.bad
+        lines += job.lines
+        for r in job.reqs {
+            try put_req(st, r)
+            n += 1
+            if r.ts > 0 and (first == 0 or r.ts < first) {
+                first = r.ts
+            }
+            if r.ts > last {
+                last = r.ts
+            }
+        }
+        for t in job.tools {
+            try ts_ins.bind_all([Value.Text(src.copy()), Value.Text(machine.copy()), Value.Int(t.ts), Value.Text(t.session.copy()), Value.Text(t.tool_id.copy()), Value.Text(t.name.copy()), Value.Text(t.file.copy()), Value.Text(job.session.project.copy())])
+            _ = try ts_ins.run()
+        }
+        let s = job.session.copy()
+        if s.first > 0 {
+            try ss_ins.bind_all([Value.Text(src.copy()), Value.Text(machine.copy()), Value.Text(s.session), Value.Text(s.project), Value.Text(s.app), Value.Text(s.cwd), Value.Text(s.branch), Value.Text(s.title), Value.Int(s.first), Value.Int(s.last), Value.Int(s.turns), Value.Int(s.user_turns), Value.Int(s.lines_added), Value.Int(s.lines_removed), Value.Real(s.cost_usd), Value.Int(s.sidechain), Value.Text(s.version), Value.Int(s.api_ms)])
+            _ = try ss_ins.run()
+        }
+    }
+    st.finish()
+    ts_ins.finish()
+    ss_ins.finish()
+    try db.commit()
+    var note = "{jobs.len()} files, {lines} lines"
+    if bad > 0 {
+        note = "{note}, {bad} unreadable"
+    }
+    let state = if jobs.is_empty() { String("empty") } else { String("ok") }
+    try set_source(db, src, root.label.copy(), n, first, last, state, note, now_ms())
+}
